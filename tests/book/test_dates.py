@@ -13,6 +13,8 @@ THURSDAY = date(2026, 12, 3)
 
 @pytest.mark.parametrize(("text", "expected"), [
     ("Une IRM du genou droit jeudi matin si possible", DatePreference(THURSDAY, THURSDAY, "matin")),
+    ("Je travaille l’après-midi, vous auriez un créneau mardi matin ?",
+     DatePreference(date(2026, 12, 1), date(2026, 12, 1), "matin")),
     ("demain", DatePreference(date(2026, 11, 29), date(2026, 11, 29))),
     ("après-demain", DatePreference(date(2026, 11, 30), date(2026, 11, 30))),
     ("la semaine prochaine", DatePreference(date(2026, 11, 30), date(2026, 12, 6))),

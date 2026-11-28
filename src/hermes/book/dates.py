@@ -33,6 +33,7 @@ _DATE = re.compile(
 )
 _PERIOD = re.compile(r"\b(?:(?P<today>ce |cet ))?(?P<period>matin|apres[- ]midi)\b")
 _NEGATION = re.compile(r"\b(?:pas|sauf) (?:le |la )?$")
+_WORK_CONSTRAINT = re.compile(r"(?:^|(?<=[,;.!?]))\s*je travaille\b[^,;.!?]*(?=[,;.!]\s+\w)")
 
 
 class DatePreferenceError(ValueError):
@@ -89,6 +90,7 @@ def _single_day(match: re.Match[str], today: date, next_week: date | None) -> da
 def parse_preference(text: str, *, today: date) -> DatePreference | None:
     """Read common French dates, including preferences embedded in an utterance."""
     normalized = " ".join(strip_accents(text.casefold()).split())
+    normalized = _WORK_CONSTRAINT.sub("", normalized)
     matches = list(_DATE.finditer(normalized))
     periods = list(_PERIOD.finditer(normalized))
     if any(_NEGATION.search(normalized[:match.start()]) for match in (*matches, *periods)):

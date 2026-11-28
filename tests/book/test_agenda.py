@@ -10,6 +10,7 @@ placed if the slots actually abut.
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -17,6 +18,26 @@ from pathlib import Path
 import pytest
 
 from hermes.book import agenda
+
+
+def test_init_db_migrates_slots_from_before_appointment_links(tmp_path: Path) -> None:
+    db = tmp_path / "legacy.db"
+    with closing(agenda.connect(db)) as conn:
+        conn.executescript("""
+            CREATE TABLE rooms (id TEXT PRIMARY KEY, modality TEXT, name TEXT);
+            CREATE TABLE slots (id TEXT PRIMARY KEY, room_id TEXT, start TEXT, "end" TEXT, status TEXT);
+            INSERT INTO rooms VALUES ('irm', 'irm', 'IRM');
+            INSERT INTO slots VALUES ('slot', 'irm', '2026-12-01 09:00', '2026-12-01 09:25', 'free');
+        """)
+
+    agenda.init_db(db)
+    agenda.init_db(db)
+
+    with closing(agenda.connect(db)) as conn:
+        slot = conn.execute("SELECT * FROM slots").fetchone()
+        assert slot["id"] == "slot" and slot["status"] == "free"
+        assert slot["appointment_id"] is None
+        assert slot["call_id"] is None and slot["held_until"] is None
 
 # --------------------------------------------------------------------------
 # Fixture data

@@ -84,6 +84,10 @@ tiens compte de ce changement avant de proposer une opération.
 - Remplis safety_mentions uniquement avec des termes de sécurité réellement
   mentionnés par le patient. Si frustration vaut soft, excuse-toi brièvement
   et simplifie la prochaine étape.
+- Si needs_intent_review est vrai, utilise la question en attente et les
+  offres pour interpréter la demande. Donne proposed_intent si tu peux
+  l'établir. Si un détail manque, propose ask. Si tu ne comprends pas
+  suffisamment la demande, propose ask sans inventer d'intention.
 
 Retourne uniquement un objet JSON qui respecte le schéma suivant. Omet les
 préférences inconnues ou mets-les à null. Hors réponse FAQ, answerable est null.
@@ -114,6 +118,7 @@ def build_prompt(
         "today_weekday": DAYS_FR[today.weekday()],
         "caller": text,
         "intent": intent.intent.value if intent else None,
+        "needs_intent_review": bool(intent and intent.action.value in ("clarify", "rephrase")),
         "frustration": frustration.level if frustration else None,
         "history": [
             {"role": turn.role, "text": turn.text}
@@ -154,6 +159,7 @@ def response_schema() -> dict[str, Any]:
     properties = {
         "reply": {"type": "string", "minLength": 1},
         "proposed_action": {"type": "string", "enum": [action.value for action in Action]},
+        "proposed_intent": {"type": "string", "enum": [intent.value for intent in Intent]},
         "slots": {
             "type": "object",
             "additionalProperties": False,
@@ -171,7 +177,8 @@ def response_schema() -> dict[str, Any]:
         "safety_mentions": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "end_call": {"type": "boolean"},
     }
-    return {"type": "object", "properties": properties, "required": list(properties),
+    return {"type": "object", "properties": properties,
+            "required": [key for key in properties if key != "proposed_intent"],
             "additionalProperties": False}
 
 
@@ -249,23 +256,26 @@ def decide(
     frustration: FrustrationScore | None = None,
     *,
     today: date | None = None,
+    use_llm: bool = True,
 ) -> AgentDecision:
     """Make one completion attempt and return its proposal or a local fallback."""
-    prompt = build_prompt(text, state, intent, faq_hits, exam_result, frustration, today=today)
     intent_label = intent.intent.value if intent else Intent.UNKNOWN.value
-    try:
-        completion = llm.complete(
-            prompt, system=system_prompt(), temperature=0.0, json_mode=True,
-            use_cache=False, timeout=get_settings().llm_timeout_s,
-        )
-    except llm.LLMTimeout:
-        failure = "timeout"
-    except llm.LLMError as exc:
-        failure = "rate_limited" if getattr(exc.__cause__, "code", None) == 429 else "provider_error"
-    else:
-        if completion.text.strip():
-            return replace(parse_response(completion.text), intent=intent_label)
-        failure = "empty_response"
+    failure = "offline"
+    if use_llm:
+        prompt = build_prompt(text, state, intent, faq_hits, exam_result, frustration, today=today)
+        try:
+            completion = llm.complete(
+                prompt, system=system_prompt(), temperature=0.0, json_mode=True,
+                use_cache=False, timeout=get_settings().llm_timeout_s,
+            )
+        except llm.LLMTimeout:
+            failure = "timeout"
+        except llm.LLMError as exc:
+            failure = "rate_limited" if getattr(exc.__cause__, "code", None) == 429 else "provider_error"
+        else:
+            if completion.text.strip():
+                return replace(parse_response(completion.text), intent=intent_label)
+            failure = "empty_response"
 
     fallback = replace(fallback_decision(failure), intent=intent_label)
     if intent and intent.intent is Intent.INFO and faq_hits and fallback_is_safe(faq_hits):

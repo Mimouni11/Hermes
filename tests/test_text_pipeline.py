@@ -8,6 +8,7 @@ from datetime import date
 from typing import Any
 
 import pytest
+from qdrant_client.http.exceptions import ResponseHandlingException
 
 from hermes import pipeline
 from hermes.guard.escalation import Priority, Reason
@@ -41,6 +42,19 @@ def test_decline_skips_completion(monkeypatch: pytest.MonkeyPatch, route_text: C
     result = pipeline.run_text_turn("Je cherche une salle de sport.", pipeline.start_call())
     assert result.reply_text == intent_gate.DECLINE_REPLIES[intent_gate.Intent.OFF_TOPIC]
     assert result.decision is None and result.escalation is None
+
+
+def test_unavailable_qdrant_reports_the_dependency(
+    monkeypatch: pytest.MonkeyPatch, route_text: Callable[..., None],
+) -> None:
+    def unavailable(*args: Any, **kwargs: Any) -> None:
+        raise ResponseHandlingException(TimeoutError())
+
+    monkeypatch.setattr(intent_gate, "classify", unavailable)
+    monkeypatch.setattr(llm, "complete", _unexpected)
+    result = pipeline.run_text_turn("Je voudrais une IRM.", pipeline.start_call())
+    assert result.error == "qdrant_unavailable"
+    assert result.escalation is not None and result.escalation.reason is Reason.SYSTEM_ERROR
 
 
 def test_urgent_text_skips_repair_routing_and_completion(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -128,18 +142,20 @@ def test_new_booking_cannot_apply_a_cancellation_proposal(
     monkeypatch.setattr(pipeline, "apply_action", _unexpected)
     monkeypatch.setattr(pipeline.tts, "synthesise", _unexpected)
     state = pipeline.start_call()
-    result = pipeline.run_text_turn(text, state, speak=True, today=date(2026, 11, 28))
+    result = pipeline.run_text_turn(text, state, today=date(2026, 11, 28))
     assert events == ["exam", "completion"]
     assert result.decision is not None and result.decision.action is Action.CANCEL
-    assert result.appointment_id is None and not result.reply_text
-    assert state.slots == {} and state.turns[-1].text == text
+    assert result.appointment_id is None and result.action is Action.ASK
+    assert state.slots == {} and state.turns[-2].text == text
+    assert state.turns[-1].text == result.reply_text
     assert {"safety", "repair", "intent", "exam", "frustration", "agent"} <= result.timings_ms.keys()
 
 
+@pytest.mark.parametrize("gate_action", [intent_gate.Action.ROUTE, intent_gate.Action.CLARIFY])
 def test_faq_grounding_uses_one_retrieval_and_one_completion(
-    monkeypatch: pytest.MonkeyPatch, route_text: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch, route_text: Callable[..., None], gate_action: intent_gate.Action,
 ) -> None:
-    route_text(intent_gate.Intent.INFO)
+    route_text(intent_gate.Intent.INFO, gate_action)
     hit = faq_rag.Retrieved(faq_rag.FaqEntry("horaires", "Quels horaires ?", "Nous ouvrons à 8h."), 1.0)
     events = []
 
@@ -150,8 +166,10 @@ def test_faq_grounding_uses_one_retrieval_and_one_completion(
     def complete(prompt: str, **kwargs: Any) -> llm.Completion:
         events.append("completion")
         assert json.loads(prompt)["faq"][0]["id"] == "horaires"
+        assert json.loads(prompt)["needs_intent_review"] is (gate_action is intent_gate.Action.CLARIFY)
         return llm.Completion(json.dumps({
             "reply": hit.entry.answer, "proposed_action": "answer", "slots": {},
+            "proposed_intent": "info",
             "answerable": True, "used_faq_ids": ["horaires"], "safety_mentions": [], "end_call": False,
         }), "test", "test", None, None, 0.1, False)
 
@@ -161,3 +179,27 @@ def test_faq_grounding_uses_one_retrieval_and_one_completion(
     result = pipeline.run_text_turn("Quels sont vos horaires ?", pipeline.start_call())
     assert events == ["retrieval", "completion"]
     assert result.decision is not None and result.decision.used_faq_ids == ("horaires",)
+    assert result.reply_text == hit.entry.answer
+
+
+def test_unresolved_intent_asks_once_then_transfers(
+    monkeypatch: pytest.MonkeyPatch, route_text: Callable[..., None],
+) -> None:
+    route_text(intent_gate.Intent.INFO, intent_gate.Action.CLARIFY)
+    monkeypatch.setattr(faq_rag, "search", lambda text: [])
+    calls = []
+
+    def complete(prompt: str, **kwargs: Any) -> llm.Completion:
+        calls.append(json.loads(prompt))
+        return llm.Completion(json.dumps({
+            "reply": "Pouvez-vous préciser ?", "proposed_action": "ask", "slots": {},
+            "answerable": None, "used_faq_ids": [], "safety_mentions": [], "end_call": False,
+        }), "test", "test", None, None, 0.1, False)
+
+    monkeypatch.setattr(llm, "complete", complete)
+    state = pipeline.start_call()
+    first = pipeline.run_text_turn("C'est à propos de la dernière fois.", state)
+    second = pipeline.run_text_turn("Oui comme l'autre fois.", state)
+    assert first.action is Action.ASK and not first.end_call
+    assert second.escalation and second.escalation.reason is Reason.REPEATED_FAILURE
+    assert len(calls) == 2 and all(call["needs_intent_review"] for call in calls)

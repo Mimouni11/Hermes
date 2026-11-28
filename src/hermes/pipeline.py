@@ -20,6 +20,8 @@ loops it over several clips for the end-to-end evaluation.
 
 from __future__ import annotations
 
+import math
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -30,17 +32,17 @@ from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
-from qdrant_client.http.exceptions import ApiException
+from qdrant_client.http.exceptions import ApiException, ResponseHandlingException, UnexpectedResponse
 
 from hermes import agent
 from hermes.agent import AgentDecision
 from hermes.book import agenda, booking
-from hermes.book.dates import DatePreferenceError
+from hermes.book.dates import DatePreferenceError, parse_preference
 from hermes.book.proposals import ProposalError, ValidatedProposal, validate_proposal
 from hermes.config import get_settings
 from hermes.guard import escalation
 from hermes.guard.escalation import Escalation
-from hermes.listen import lexicon
+from hermes.listen import audio_quality, lexicon, stt
 from hermes.listen.audio_quality import AudioReport
 from hermes.listen.stt import Transcript
 from hermes.speak import tts
@@ -50,6 +52,8 @@ from hermes.understand import exam_bot, faq_rag, intent_gate
 from hermes.understand.frustration import FrustrationScore
 from hermes.understand.intent_gate import IntentDecision
 
+_CALL_EXIT = re.compile(r"\b(?:au revoir|je rappellerai|tromp[ée] de num[ée]ro)\b[.!]?$", re.IGNORECASE)
+_EXAM_CORRECTION = re.compile(r"\b(?:en fait c est|je me suis trompe d examen)\b")
 
 @dataclass
 class TurnResult:
@@ -70,6 +74,7 @@ class TurnResult:
     timings_ms: dict[str, float] = field(default_factory=dict)
     error: str | None = None
     action: Action | None = None
+    exam_id: str | None = None
 
 
 def score_frustration(text: str, lang: str = "fr") -> FrustrationScore:
@@ -98,13 +103,82 @@ def _timed(result: TurnResult, stage: str) -> Iterator[None]:
         result.timings_ms[stage] = (perf_counter() - started) * 1000
 
 
+def _turn_result(state: DialogueState) -> TurnResult:
+    return TurnResult(
+        call_id=state.call_id, turn_index=1 + sum(turn.role == "caller" for turn in state.turns),
+        audio_report=None, transcript=None, intent=None, frustration=None, decision=None,
+        escalation=None, reply_text="", reply_audio=None, appointment_id=None,
+        end_call=state.escalated or state.closed, exam_id=state.slots.get("exam_id"),
+    )
+
+
+def _finish_turn(
+    result: TurnResult, state: DialogueState, text: str, reply: str, speak: bool,
+) -> TurnResult:
+    result.reply_text = reply
+    label = result.intent.intent.value if result.intent else None
+    state.turns.append(Turn("caller", text, intent=label))
+    if reply:
+        state.turns.append(Turn("agent", reply, action=result.action.value if result.action else None))
+        if speak:
+            try:
+                with _timed(result, "tts"):
+                    result.reply_audio = tts.synthesise(reply)
+            except (OSError, RuntimeError) as exc:
+                result.error = type(exc).__name__
+    return result
+
+
+def _retry_audio(result: TurnResult, state: DialogueState, reply: str, speak: bool) -> TurnResult:
+    state.record_frustration(None)
+    result.action = Action.ASK
+    if state.record_retry(audio=True):
+        reply = intent_gate.DEFAULT_TRANSFER_REPLY
+        result.action = Action.ESCALATE
+        result.end_call = True
+        result.escalation = Escalation(
+            True, escalation.Reason.AUDIO_QUALITY, escalation.Priority.NORMAL, reply, None, True,
+        )
+        try:
+            end_call(state, outcome="transferred")
+        except (sqlite3.Error, OSError, agenda.AgendaError) as exc:
+            result.error = type(exc).__name__
+        state.escalated = True
+    return _finish_turn(result, state, "[audio incompris]", reply, speak)
+
+
 def run_turn(
     audio_path: str | Path,
     state: DialogueState,
     speak: bool = True,
+    *,
+    use_llm: bool = True,
 ) -> TurnResult:
-    """Run one full turn: caller audio in, agent audio out."""
-    ...
+    """Check and transcribe audio, then use the same turn pipeline as typed text."""
+    result = _turn_result(state)
+    if result.end_call:
+        return result
+    retry = "Je n'ai pas bien entendu. Pouvez-vous répéter, s'il vous plaît ?"
+    try:
+        with _timed(result, "audio_quality"):
+            samples, rate = audio_quality.load_audio(audio_path)
+            result.audio_report = audio_quality.check_samples(samples, rate)
+        if not result.audio_report.is_acceptable:
+            return _retry_audio(result, state, audio_quality.retry_prompt(result.audio_report), speak)
+        with _timed(result, "stt"):
+            result.transcript = stt.transcribe_samples(samples, rate)
+    except (OSError, RuntimeError, ValueError) as exc:
+        result.error = type(exc).__name__
+        return _retry_audio(result, state, retry, speak)
+    transcript = result.transcript
+    if (stt.is_empty(transcript) or not math.isfinite(transcript.confidence)
+            or transcript.confidence < get_settings().min_confidence):
+        return _retry_audio(result, state, retry, speak)
+    routed = run_text_turn(transcript.text, state, speak=speak, use_llm=use_llm)
+    routed.audio_report = result.audio_report
+    routed.transcript = transcript
+    routed.timings_ms = {**result.timings_ms, **routed.timings_ms}
+    return routed
 
 
 def run_text_turn(
@@ -113,31 +187,18 @@ def run_text_turn(
     speak: bool = False,
     *,
     today: date | None = None,
+    use_llm: bool = True,
 ) -> TurnResult:
     """Route a typed turn and apply guarded appointment operations."""
-    result = TurnResult(
-        call_id=state.call_id,
-        turn_index=1 + sum(turn.role == "caller" for turn in state.turns),
-        audio_report=None, transcript=None, intent=None, frustration=None, decision=None,
-        escalation=None, reply_text="", reply_audio=None, appointment_id=None, end_call=False,
-    )
-    if state.escalated or state.closed:
-        result.end_call = True
+    result = _turn_result(state)
+    if result.end_call:
         return result
 
     def finish(reply: str = "") -> TurnResult:
-        result.reply_text = reply
-        label = result.intent.intent.value if result.intent else None
-        state.turns.append(Turn("caller", text, intent=label))
-        if reply:
-            state.turns.append(Turn("agent", reply, action=result.action.value if result.action else None))
-            if speak:
-                try:
-                    with _timed(result, "tts"):
-                        result.reply_audio = tts.synthesise(reply)
-                except (OSError, RuntimeError) as exc:
-                    result.error = type(exc).__name__
-        return result
+        result.exam_id = result.exam_id or state.slots.get("exam_id")
+        if reply and result.frustration and result.frustration.level == "soft" and not result.end_call:
+            reply = "Je suis désolé pour l'attente. " + reply
+        return _finish_turn(result, state, text, reply, speak)
 
     def transfer(reason: escalation.Reason, reply: str = intent_gate.DEFAULT_TRANSFER_REPLY,
                  priority: escalation.Priority = escalation.Priority.NORMAL) -> TurnResult:
@@ -155,8 +216,24 @@ def run_text_turn(
         result.action = reply.action
         result.appointment_id = reply.reference
         result.end_call = state.closed
+        result.exam_id = state.slots.get("exam_id") or result.exam_id
         state.reset_retries()
         return finish(reply.text)
+
+    def clarify_uncertainty() -> TurnResult:
+        if state.record_retry():
+            return transfer(escalation.Reason.REPEATED_FAILURE)
+        questions = {
+            OutstandingQuestion.CONFIRMATION: "Vous confirmez ce qui vient d'être lu, oui ou non ?",
+            OutstandingQuestion.SLOT_CHOICE: "Quel numéro de créneau choisissez-vous ?",
+            OutstandingQuestion.LATERALITY: exam_bot.SIDE_QUESTION,
+            OutstandingQuestion.DATE_PREFERENCE: "Quel jour et quel moment vous conviendraient ?",
+            OutstandingQuestion.REFERENCE: "Quelle est la référence de votre rendez-vous ?",
+        }
+        result.action = Action.ASK
+        return finish(questions.get(
+            state.outstanding_question, "Pouvez-vous préciser ce que vous souhaitez faire ?",
+        ))
 
     def refresh_booking() -> TurnResult:
         exam_id = state.slots.get("exam_id")
@@ -189,6 +266,11 @@ def run_text_turn(
             return transfer(escalation.Reason.MEDICAL_ADVICE,
                             intent_gate.TRANSFER_REPLIES[intent_gate.Intent.MEDICAL_QUESTION])
 
+        if _CALL_EXIT.search(routed_text.strip()):
+            end_call(state, outcome="caller_left")
+            result.action, result.end_call = Action.END, True
+            return finish("D'accord. Au revoir.")
+
         pending = state.confirmation
         if pending and state.resolve_confirmation(routed_text) is False:
             with _timed(result, "agenda"):
@@ -207,44 +289,78 @@ def run_text_turn(
 
         with _timed(result, "intent"):
             intent = result.intent = intent_gate.classify(routed_text, lang="fr", state=state)
+        folded = exam_bot.fold(routed_text)
+        mentions_exam = bool(exam_bot.modalities_in(folded))
+        pending_choice = state.outstanding_question in (
+            OutstandingQuestion.SLOT_CHOICE, OutstandingQuestion.CONFIRMATION,
+        )
+        if (pending_choice and intent.intent is intent_gate.Intent.NEW_APPOINTMENT
+                and intent.action is intent_gate.Action.ROUTE and intent.reason == "routed"
+                and not mentions_exam and not _EXAM_CORRECTION.search(folded)):
+            intent = result.intent = replace(
+                intent, action=intent_gate.Action.CLARIFY, reason="pending_booking_reply",
+            )
         if intent.action is intent_gate.Action.TRANSFER:
             state.record_frustration(None)
             reason = (escalation.Reason.MEDICAL_ADVICE if intent.intent is intent_gate.Intent.MEDICAL_QUESTION
                       else escalation.Reason.CALLER_REQUEST)
             return transfer(reason, intent_gate.reply_for(intent))
-        if intent.action is intent_gate.Action.DECLINE:
-            state.record_frustration(None)
-            state.reset_retries()
-            return finish(intent_gate.reply_for(intent))
-
         with _timed(result, "frustration"):
             result.frustration = score_frustration(routed_text)
         if state.record_frustration(result.frustration.level):
             return transfer(escalation.Reason.FRUSTRATION)
-        if intent.action is intent_gate.Action.REPHRASE and state.record_retry():
-            return transfer(escalation.Reason.REPEATED_FAILURE)
-        if intent.action is not intent_gate.Action.ROUTE:
+        if intent.action is intent_gate.Action.DECLINE:
+            state.reset_retries()
+            result.action = Action.REFUSE
+            return finish(intent_gate.reply_for(intent))
+        review_intent = (
+            use_llm and intent.action in (intent_gate.Action.CLARIFY, intent_gate.Action.REPHRASE)
+            and intent.reason not in ("empty", "slot_choice_out_of_range")
+            and (intent.reason != "too_short" or (
+                state.outstanding_question is not None
+                and routed_text.casefold().strip(" .?!") not in ("", "hmm", "euh", "allô", "allo")
+            ))
+        )
+        if intent.action is not intent_gate.Action.ROUTE and not review_intent:
+            if intent.reason == "pending_booking_reply":
+                return clarify_uncertainty()
+            if intent.action is intent_gate.Action.REPHRASE and state.record_retry():
+                return transfer(escalation.Reason.REPEATED_FAILURE)
+            result.action = Action.ASK
             return finish(intent_gate.reply_for(intent))
 
         faq_hits = None
         exam_result = None
-        if intent.intent is intent_gate.Intent.INFO:
+        mentions_exam = review_intent and mentions_exam
+        if intent.intent is intent_gate.Intent.INFO or (review_intent and (
+            intent.runner_up is intent_gate.Intent.INFO
+            or intent.intent in (intent_gate.Intent.UNKNOWN, intent_gate.Intent.OUT_OF_SCOPE)
+        )):
             with _timed(result, "faq"):
                 faq_hits = faq_rag.search(routed_text)
             if faq_hits and faq_hits[0].score < get_settings().faq_accept_threshold:
                 faq_hits = []
-        elif intent.intent is intent_gate.Intent.NEW_APPOINTMENT:
+        if intent.intent is intent_gate.Intent.NEW_APPOINTMENT or mentions_exam:
             exam_text = None
-            if intent.reason == "routed":
+            if intent.reason == "routed" or mentions_exam:
                 exam_text = routed_text
             elif intent.reason == "laterality_reply" and state.exam_request:
                 exam_text = f"{state.exam_request}. {routed_text}"
             if exam_text is not None:
                 with _timed(result, "exam"):
                     exam_result = exam_bot.identify(exam_text, repair=False, use_llm=False)
+                if exam_result.exam_id:
+                    result.exam_id = exam_result.exam_id
             if exam_result and exam_result.needs_human:
+                result.exam_id = exam_result.exam_id
                 return transfer(escalation.Reason.MEDICAL_ADVICE,
                                 exam_result.question or intent_gate.DEFAULT_TRANSFER_REPLY)
+    except ResponseHandlingException:
+        result.error = "qdrant_unavailable"
+        return transfer(escalation.Reason.SYSTEM_ERROR)
+    except UnexpectedResponse as exc:
+        result.error = "qdrant_collection_missing" if exc.status_code == 404 else "qdrant_error"
+        return transfer(escalation.Reason.SYSTEM_ERROR)
     except (ApiException, OSError, RuntimeError, sqlite3.Error) as exc:
         result.error = type(exc).__name__
         return transfer(escalation.Reason.SYSTEM_ERROR)
@@ -252,9 +368,45 @@ def run_text_turn(
     with _timed(result, "agent"):
         result.decision = agent.decide(
             routed_text, state, intent=intent, faq_hits=faq_hits, exam_result=exam_result,
-            frustration=result.frustration, today=today,
+            frustration=result.frustration, today=today or agenda.current_time().date(), use_llm=use_llm,
         )
     decision = result.decision
+    if review_intent:
+        proposed_intent = intent_gate.Intent.from_label(decision.raw.get("proposed_intent", ""))
+        if proposed_intent in intent_gate.ALWAYS_TRANSFER:
+            reason = (escalation.Reason.MEDICAL_ADVICE
+                      if proposed_intent is intent_gate.Intent.MEDICAL_QUESTION
+                      else escalation.Reason.CALLER_REQUEST)
+            return transfer(reason, intent_gate.TRANSFER_REPLIES[proposed_intent])
+        if decision.fallback_reason or decision.action in (Action.ASK, Action.ESCALATE):
+            return clarify_uncertainty()
+        if (proposed_intent is intent_gate.Intent.UNKNOWN
+                and decision.action in (Action.HOLD, Action.BOOK, Action.OFFER_SLOTS)
+                and state.outstanding_question is not None):
+            proposed_intent = (
+                intent_gate.Intent.EXISTING_APPOINTMENT if state.existing_appointment
+                else intent_gate.Intent.NEW_APPOINTMENT
+            )
+        if proposed_intent not in intent_gate.HANDLED:
+            return clarify_uncertainty()
+        if proposed_intent is intent_gate.Intent.INFO and not decision.answerable:
+            return clarify_uncertainty()
+        intent = result.intent = replace(
+            intent, intent=proposed_intent, action=intent_gate.Action.ROUTE,
+            reason="llm_context", in_scope=True,
+        )
+    if intent.intent is intent_gate.Intent.INFO and not decision.fallback_reason:
+        grounded = {hit.faq_id: hit.entry.answer for hit in (faq_hits or [])}
+        if (decision.action is Action.ANSWER and decision.answerable
+                and decision.used_faq_ids and set(decision.used_faq_ids) <= grounded.keys()):
+            state.reset_retries()
+            result.action = Action.ANSWER
+            answers = dict.fromkeys(grounded[key] for key in decision.used_faq_ids)
+            return finish(" ".join(answers))
+        if review_intent:
+            return clarify_uncertainty()
+        return transfer(escalation.Reason.OUT_OF_SCOPE,
+                        "Je n'ai pas la réponse à cette question. " + intent_gate.DEFAULT_TRANSFER_REPLY)
     existing = intent.intent is intent_gate.Intent.EXISTING_APPOINTMENT
     if existing:
         try:
@@ -267,7 +419,9 @@ def run_text_turn(
             return finish_booking(setup)
 
     if existing or intent.intent is intent_gate.Intent.NEW_APPOINTMENT:
-        proposed = _booking_proposal(decision, routed_text, state, intent, exam_result)
+        proposed = _booking_proposal(
+            decision, routed_text, state, intent, exam_result, today=today or agenda.current_time().date(),
+        )
         if existing:
             allowed = ((Action.CANCEL,) if state.pending_action is Action.CANCEL
                        else (Action.OFFER_SLOTS, Action.HOLD, Action.RESCHEDULE))
@@ -281,7 +435,7 @@ def run_text_turn(
                                 else escalation.Reason.MEDICAL_ADVICE)
             try:
                 with _timed(result, "agenda"):
-                    now = datetime.now()
+                    now = agenda.current_time()
                     if today is not None:
                         now = datetime.combine(today, now.time())
                     last_day = agenda.last_bookable_day() or now.date()
@@ -317,6 +471,8 @@ def run_text_turn(
                 result.error = type(exc).__name__
                 return transfer(escalation.Reason.SYSTEM_ERROR)
             if not (exam_result and exam_result.question):
+                if review_intent:
+                    return clarify_uncertainty()
                 result.action = Action.ASK
                 return finish("Pouvez-vous préciser le rendez-vous que vous souhaitez ?")
         if exam_result and exam_result.question:
@@ -334,6 +490,7 @@ def run_text_turn(
             state.reset_retries()
         elif state.record_retry():
             return transfer(escalation.Reason.REPEATED_FAILURE)
+        result.action = decision.action
         return finish(decision.reply)
 
     if intent.intent is intent_gate.Intent.NEW_APPOINTMENT and decision.action is Action.ASK:
@@ -342,15 +499,20 @@ def run_text_turn(
             state.outstanding_question = OutstandingQuestion.DATE_PREFERENCE
         result.action = Action.ASK
         return finish("Quel jour et quel moment vous conviendraient ?")
-    return finish()
+    if review_intent:
+        return clarify_uncertainty()
+    result.action = Action.ASK
+    return finish("Pouvez-vous préciser votre demande, s'il vous plaît ?")
 
 
 def _booking_proposal(
     decision: AgentDecision, text: str, state: DialogueState, intent: IntentDecision,
     exam_result: exam_bot.ExamMatch | None,
+    *, today: date,
 ) -> AgentDecision:
     """Recover deterministic booking moves from clear caller input."""
-    if state.resolve_ordinal(text) is not None and decision.action is not Action.HOLD:
+    if ((state.resolve_ordinal(text) or state.resolve_offer_period(text)) is not None
+            and decision.action is not Action.HOLD):
         return replace(decision, action=Action.HOLD, slots={})
     pending = state.confirmation
     if pending and state.resolve_confirmation(text) is True and decision.action is not pending.action:
@@ -363,6 +525,13 @@ def _booking_proposal(
     can_search_locally = bool(
         decision.fallback_reason and exam_result and exam_result.status is exam_bot.Status.MATCHED
     ) or intent.reason == "date_reply" or waiting_to_search
+    if (decision.action is Action.ASK and exam_result and exam_result.status is exam_bot.Status.MATCHED):
+        try:
+            stated_preference = parse_preference(text, today=today)
+        except DatePreferenceError:
+            stated_preference = None
+        if stated_preference and stated_preference.start is not None:
+            can_search_locally = True
     if can_search_locally and decision.action is not Action.OFFER_SLOTS:
         return replace(decision, action=Action.OFFER_SLOTS, slots={})
     return decision
@@ -371,9 +540,21 @@ def _booking_proposal(
 def run_call(
     audio_paths: list[str | Path],
     caller_id: str | None = None,
+    *,
+    speak: bool = True,
 ) -> list[TurnResult]:
     """Run a whole scripted call, one clip per turn."""
-    ...
+    state = start_call(caller_id)
+    results = []
+    try:
+        for path in audio_paths:
+            turn = run_turn(path, state, speak=speak)
+            results.append(turn)
+            if turn.end_call:
+                break
+    finally:
+        end_call(state, outcome="finished")
+    return results
 
 
 def apply_action(

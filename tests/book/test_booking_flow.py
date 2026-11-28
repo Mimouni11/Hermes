@@ -12,7 +12,13 @@ from hermes import pipeline
 from hermes.book import agenda
 from hermes.infra import llm
 from hermes.state import Action, DialogueState, OutstandingQuestion
-from hermes.understand import exam_bot, intent_gate
+from hermes.understand import exam_bot, faq_rag, intent_gate
+
+
+_WORK_REQUEST = (
+    "Bonjour, j’ai une ordonnance pour une IRM du genou droit. "
+    "Je travaille l’après-midi, vous auriez un créneau mardi matin ?"
+)
 
 
 @pytest.fixture
@@ -26,6 +32,7 @@ def booking_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DialogueSta
     monkeypatch.setattr(agenda, "_EXAM_CACHE", {})
     agenda.init_db()
     day = date.today() + timedelta(days=7)
+    day += timedelta(days=(1 - day.weekday()) % 7)
     start = datetime.combine(day, datetime.min.time()).replace(hour=9)
     with closing(agenda.connect()) as conn, agenda.transaction(conn):
         conn.execute("INSERT INTO rooms (id, modality, name) VALUES ('irm', 'irm', 'IRM')")
@@ -49,7 +56,7 @@ def booking_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DialogueSta
     classify = intent_gate.classify
 
     def route(text: str, **kwargs: Any) -> intent_gate.IntentDecision:
-        if text == "Une IRM du genou droit":
+        if text in ("Une IRM du genou droit", _WORK_REQUEST):
             intent = intent_gate.Intent.NEW_APPOINTMENT
         elif "rendez-vous" in text or "date de mon examen" in text:
             intent = intent_gate.Intent.EXISTING_APPOINTMENT
@@ -60,7 +67,7 @@ def booking_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DialogueSta
         )
 
     def completion(prompt: str, **kwargs: Any) -> llm.Completion:
-        if json.loads(prompt)["caller"] == "oui":
+        if json.loads(prompt)["caller"] in ("oui", "oui oui"):
             raise llm.LLMTimeout("test")
         return llm.Completion(json.dumps({
             "reply": "Je vérifie les disponibilités.",
@@ -73,12 +80,12 @@ def booking_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DialogueSta
     return pipeline.start_call()
 
 
-def _choose_last(state: DialogueState) -> agenda.Offer:
+def _choose_last(state: DialogueState, choice: str = "le dernier") -> agenda.Offer:
     offered = pipeline.run_text_turn("Une IRM du genou droit", state)
     assert offered.action is Action.OFFER_SLOTS
     assert len(state.live_offers) == 3 and "option 3" in offered.reply_text
     offer = state.live_offers[-1]
-    held = pipeline.run_text_turn("le dernier", state)
+    held = pipeline.run_text_turn(choice, state)
     assert held.action is Action.CONFIRM and held.appointment_id is None
     assert "Vous confirmez" in held.reply_text
     assert agenda.counts_by_status().get("booked", 0) == 0
@@ -86,15 +93,103 @@ def _choose_last(state: DialogueState) -> agenda.Offer:
     return offer
 
 
+@pytest.mark.parametrize("choice", [
+    "D’accord, je vais prendre celui juste après le premier, alors.",
+    "Je préfère le créneau du milieu.",
+])
+def test_slot_choice_after_faq_keeps_the_exam_and_offers(
+    booking_call: DialogueState, monkeypatch: pytest.MonkeyPatch, choice: str,
+) -> None:
+    first = pipeline.run_text_turn("Une IRM du genou droit", booking_call)
+    assert first.action is Action.OFFER_SLOTS
+    offers = booking_call.live_offers
+    faq = "Ah, juste avant de choisir, vous ouvrez à quelle heure ?"
+    entry = faq_rag.FaqEntry("horaires", "Quels horaires ?", "Nous ouvrons à 8h.")
+    monkeypatch.setattr(faq_rag, "search", lambda text: [faq_rag.Retrieved(entry, 1.0)])
+
+    def no_exam_lookup(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("an FAQ or a slot choice must not restart exam identification")
+
+    monkeypatch.setattr(exam_bot, "identify", no_exam_lookup)
+    classify = intent_gate.classify
+
+    def route(text: str, **kwargs: Any) -> intent_gate.IntentDecision:
+        if text == faq or text == "Je préfère le créneau du milieu.":
+            intent = intent_gate.Intent.INFO if text == faq else intent_gate.Intent.NEW_APPOINTMENT
+            return intent_gate.IntentDecision(
+                intent, intent_gate.Action.ROUTE, 1, 1, 1, None, True, "routed", {}, {}, (),
+            )
+        return classify(text, **kwargs)
+
+    def complete(prompt: str, **kwargs: Any) -> llm.Completion:
+        context = json.loads(prompt)
+        assert context["known_slots"]["exam_id"] == "EX034"
+        assert [offer["index"] for offer in context["offers"]] == [1, 2, 3]
+        assert "exam" not in context
+        answering = context["caller"] == faq
+        payload = {
+            "reply": "D'accord.", "proposed_action": "answer" if answering else "hold",
+            "proposed_intent": "info" if answering else "new_appointment",
+            "slots": {} if answering else {"slot_index": 2},
+            "answerable": answering or None, "used_faq_ids": [entry.faq_id] if answering else [],
+            "safety_mentions": [], "end_call": False,
+        }
+        if not answering:
+            assert {"role": "agent", "text": entry.answer} in context["history"]
+        return llm.Completion(json.dumps(payload), "test", "test", None, None, 0.1, False)
+
+    monkeypatch.setattr(intent_gate, "classify", route)
+    monkeypatch.setattr(llm, "complete", complete)
+    assert pipeline.run_text_turn(faq, booking_call).reply_text == entry.answer
+    assert booking_call.live_offers == offers
+    result = pipeline.run_text_turn(choice, booking_call)
+    assert result.action is Action.CONFIRM
+    assert booking_call.confirmation and booking_call.confirmation.offer == offers[1]
+
+
 def test_booking_confirms_the_held_window_even_on_timeout(booking_call: DialogueState) -> None:
-    offer = _choose_last(booking_call)
-    result = pipeline.run_text_turn("oui", booking_call)
+    offer = _choose_last(booking_call, "le 3eme option")
+    result = pipeline.run_text_turn("oui oui", booking_call)
     assert result.action is Action.BOOK and result.appointment_id
     appointment = agenda.get_appointment(result.appointment_id)
     assert (appointment.exam_id, appointment.slot_ids) == ("EX034", offer.slot_ids)
     assert appointment.ref_code in result.reply_text and result.end_call
     duplicate = pipeline.run_text_turn("oui", booking_call)
     assert duplicate.end_call and duplicate.appointment_id is None
+
+
+def test_spoken_offers_use_distinct_times_across_rooms(booking_call: DialogueState) -> None:
+    with closing(agenda.connect()) as conn, agenda.transaction(conn):
+        conn.execute("INSERT INTO rooms (id, modality, name) VALUES ('irm-2', 'irm', 'IRM 2')")
+        conn.execute("""
+            INSERT INTO slots (id, room_id, start, "end", status)
+            SELECT id || '-duplicate', 'irm-2', start, "end", status FROM slots WHERE room_id = 'irm'
+        """)
+
+    result = pipeline.run_text_turn("Une IRM du genou droit", booking_call)
+    assert result.action is Action.OFFER_SLOTS
+    assert len(booking_call.live_offers) == 3
+    assert len({offer.start for offer in booking_call.live_offers}) == 3
+
+
+def test_explicit_day_is_used_when_the_model_reasks(
+    booking_call: DialogueState, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tuesday = agenda.last_bookable_day()
+    assert tuesday is not None and tuesday.weekday() == 1
+
+    def complete(prompt: str, **kwargs: Any) -> llm.Completion:
+        return llm.Completion(json.dumps({
+            "reply": "Quel jour vous conviendrait ?", "proposed_action": "ask", "slots": {},
+            "answerable": None, "used_faq_ids": [], "safety_mentions": [], "end_call": False,
+        }), "test", "test", None, None, 0.1, False)
+
+    monkeypatch.setattr(llm, "complete", complete)
+    with agenda.frozen_clock(datetime.combine(tuesday - timedelta(days=3), datetime.min.time())):
+        result = pipeline.run_text_turn(_WORK_REQUEST, booking_call)
+    assert result.action is Action.OFFER_SLOTS
+    assert booking_call.live_offers
+    assert all(offer.start.date() == tuesday and offer.is_morning for offer in booking_call.live_offers)
 
 
 def test_released_hold_cannot_be_confirmed_even_with_unchanged_dialogue(
@@ -115,6 +210,51 @@ def test_declining_confirmation_releases_the_hold(booking_call: DialogueState) -
     assert result.action is Action.ASK
     assert booking_call.outstanding_question is OutstandingQuestion.DATE_PREFERENCE
     assert all(agenda.get_slot(slot_id).status == "free" for slot_id in offer.slot_ids)
+
+
+def test_caller_can_correct_a_yes_before_booking(
+    booking_call: DialogueState, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    offer = _choose_last(booking_call)
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("an explicit withdrawal should be resolved in the pending confirmation")
+
+    monkeypatch.setattr(intent_gate, "classify", unexpected)
+    monkeypatch.setattr(llm, "complete", unexpected)
+    result = pipeline.run_text_turn(
+        "Oui… enfin non, je viens de voir que je travaille à cette heure-là.", booking_call,
+    )
+    assert result.action is Action.ASK and result.appointment_id is None
+    assert result.escalation is None and booking_call.confirmation is None
+    assert booking_call.outstanding_question is OutstandingQuestion.DATE_PREFERENCE
+    assert all(agenda.get_slot(slot_id).status == "free" for slot_id in offer.slot_ids)
+
+
+def test_uncertain_confirmation_cannot_be_authorized_by_the_model(
+    booking_call: DialogueState, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    offer = _choose_last(booking_call)
+    monkeypatch.setattr(intent_gate, "classify", lambda *args, **kwargs: intent_gate.IntentDecision(
+        intent_gate.Intent.INFO, intent_gate.Action.CLARIFY, 0.8, 0.4, 0.1,
+        intent_gate.Intent.NEW_APPOINTMENT, True, "ambiguous", {}, {}, (),
+    ))
+    monkeypatch.setattr(pipeline.faq_rag, "search", lambda text: [])
+
+    def complete(prompt: str, **kwargs: Any) -> llm.Completion:
+        context = json.loads(prompt)
+        assert context["needs_intent_review"] and context["outstanding_question"] == "confirmation"
+        return llm.Completion(json.dumps({
+            "reply": "Je confirme.", "proposed_action": "book", "proposed_intent": "new_appointment",
+            "slots": {"confirmation": True}, "answerable": None, "used_faq_ids": [],
+            "safety_mentions": [], "end_call": False,
+        }), "test", "test", None, None, 0.1, False)
+
+    monkeypatch.setattr(llm, "complete", complete)
+    result = pipeline.run_text_turn("Oui, si c'est plutôt vendredi", booking_call)
+    assert result.action is Action.ASK and result.appointment_id is None
+    assert "oui ou non" in result.reply_text
+    assert all(agenda.get_slot(slot_id).status == "held" for slot_id in offer.slot_ids)
 
 
 def test_reschedule_accepts_reference_on_next_turn_and_keeps_it(

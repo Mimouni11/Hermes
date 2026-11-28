@@ -25,6 +25,10 @@ def offers() -> tuple[Offer, ...]:
     ("le premier me va", 0),
     ("le premier ira", 0),
     ("le 2ème", 1),
+    ("le 3eme option", 2),
+    ("l’option 3", 2),
+    ("D’accord, je vais prendre celui juste après le premier, alors.", 1),
+    ("celui juste avant le dernier", 1),
 ])
 def test_ordinal_uses_presented_order(offers: tuple[Offer, ...], text: str, index: int) -> None:
     state = DialogueState("call")
@@ -34,6 +38,7 @@ def test_ordinal_uses_presented_order(offers: tuple[Offer, ...], text: str, inde
 
 @pytest.mark.parametrize("text", [
     "le cinquième",
+    "celui juste après le dernier",
     "non, pas le deuxième",
     "le premier ou le deuxième",
     "et mon dernier scanner montrait une tache sur le foie, c'est grave ?",

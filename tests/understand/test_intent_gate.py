@@ -172,6 +172,7 @@ def test_pending_slot_choice_routes_only_matching_replies(
 
 @pytest.mark.parametrize(("text", "operation", "expected_intent", "confirmed"), [
     ("oui", BookingAction.BOOK, Intent.NEW_APPOINTMENT, True),
+    ("oui oui", BookingAction.BOOK, Intent.NEW_APPOINTMENT, True),
     ("oui c’est parfait", BookingAction.BOOK, Intent.NEW_APPOINTMENT, True),
     ("parfait", BookingAction.RESCHEDULE, Intent.EXISTING_APPOINTMENT, True),
     ("oui, annulez-le", BookingAction.CANCEL, Intent.EXISTING_APPOINTMENT, True),
@@ -219,6 +220,7 @@ def test_qualified_yes_does_not_confirm_an_operation() -> None:
     state = DialogueState("call", pending_action=BookingAction.BOOK,
                           outstanding_question=OutstandingQuestion.CONFIRMATION)
     assert state.resolve_confirmation("oui mais plutôt jeudi") is None
+    assert state.resolve_confirmation("oui oui, mais plutôt jeudi") is None
     assert state.resolve_confirmation("oui, annulez-le") is None
 
 

@@ -9,7 +9,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from hermes.book.agenda import REF_ALPHABET, REF_LENGTH, Appointment, Offer, strip_accents
+from hermes.book.agenda import REF_ALPHABET, REF_LENGTH, Appointment, Offer, period_bounds, strip_accents
 from hermes.book.dates import DatePreference
 from hermes.config import RETRY_TRANSFER_THRESHOLD, SOFT_FRUSTRATION_TRANSFER_THRESHOLD
 
@@ -66,12 +66,19 @@ _ORDINALS = {
 }
 _OFFER_CHOICE = re.compile(
     r"(?:(?:d['’]accord|ok|bon|oui)[, ]+)?"
+    r"(?:(?:je vais prendre|je prends|je prendrai) )?"
+    r"(?:(?:celui|celle)(?: qui est)? (?:juste )?(?P<relative>avant|apres) )?"
     r"(?:(?:le|la) )?"
-    r"(?P<ordinal>" + "|".join(_ORDINALS) + r"|derniere?|(?P<number>[1-9][0-9]?)(?:er|re|e|eme))"
-    r"(?: creneau)?(?: alors| me va| ira| s['’]il vous plait)?[.!]?"
+    r"(?P<ordinal>" + "|".join(_ORDINALS) + r"|derniere?|(?P<number>[1-9][0-9]?)(?:er|re|e|eme)"
+    r"|(?:l')?option (?P<option_number>[1-9][0-9]?))"
+    r"(?: creneau| option)?(?:,? alors| me va| ira| s['’]il vous plait)?[.!]?"
 )
-_AFFIRMATIVE = re.compile(r"(?:oui(?:[ ,]+(?:c'est (?:parfait|bon|ça)|voilà|merci))?|parfait)")
+_AFFIRMATIVE = re.compile(
+    r"(?:(?:oui(?:[ ,]+oui)*|d'accord)(?:[ ,]+(?:c'est (?:parfait|bon|ça)|voilà|merci))?|parfait)"
+)
+_OFFER_PERIOD = re.compile(r"(?:celui|celle|le creneau) (?:du |de l')(?P<period>matin|apres[- ]midi)[.!]?")
 _NEGATIVE = re.compile(r"non(?: merci)?")
+_WITHDRAWN_YES = re.compile(r"oui[ ,.?!;…]+(?:enfin|pardon) non(?:[ ,;:].*)?")
 _KEEP_APPOINTMENT = re.compile(r"(?:non(?: attendez)?[ ,]+)?(?:finalement )?je (?:le|la) garde")
 _SIDE_REPLY = re.compile(r"(?:(?:le|la|c[oô]t[ée]|[àa]) )?(?:droit[e]?|gauche|bilat[ée]ral[e]?)")
 _CONFIRMABLE_ACTIONS = {Action.BOOK, Action.RESCHEDULE, Action.CANCEL}
@@ -87,6 +94,11 @@ def _normalize_reply(text: str) -> str:
 def is_ordinal_reply(text: str) -> bool:
     """Whether the full utterance has the form of a numbered choice."""
     return _OFFER_CHOICE.fullmatch(strip_accents(_normalize_reply(text))) is not None
+
+
+def offer_reply_period(text: str) -> str | None:
+    match = _OFFER_PERIOD.fullmatch(strip_accents(_normalize_reply(text)))
+    return ("matin" if match["period"] == "matin" else "après-midi") if match else None
 
 
 def appointment_reference(text: str, *, expecting_reference: bool = False) -> str | None:
@@ -162,11 +174,27 @@ class DialogueState:
             return None
         ordinal = match["ordinal"]
         if ordinal in ("dernier", "derniere"):
-            return self.live_offers[-1]
-        number = int(match["number"]) if match["number"] else _ORDINALS[ordinal]
+            number = len(self.live_offers)
+        else:
+            spoken_number = match["number"] or match["option_number"]
+            number = int(spoken_number) if spoken_number else _ORDINALS[ordinal]
+        if match["relative"] == "apres":
+            number += 1
+        elif match["relative"] == "avant":
+            number -= 1
         if 1 <= number <= len(self.live_offers):
             return self.live_offers[number - 1]
         return None
+
+    def resolve_offer_period(self, text: str) -> Offer | None:
+        if self.outstanding_question is not OutstandingQuestion.SLOT_CHOICE:
+            return None
+        period = offer_reply_period(text)
+        if period is None:
+            return None
+        start, end = period_bounds(period)
+        offers = [offer for offer in self.live_offers if start <= offer.start.hour < end]
+        return offers[0] if len(offers) == 1 else None
 
     def resolve_confirmation(self, text: str) -> bool | None:
         """Read an explicit yes or no to a pending booking operation."""
@@ -178,7 +206,7 @@ class DialogueState:
             return True
         if self.pending_action is Action.CANCEL and re.fullmatch(r"oui[ ,]+annulez-le", normalized):
             return True
-        if _NEGATIVE.fullmatch(normalized):
+        if _NEGATIVE.fullmatch(normalized) or _WITHDRAWN_YES.fullmatch(normalized):
             return False
         if self.pending_action is Action.CANCEL and _KEEP_APPOINTMENT.fullmatch(normalized):
             return False

@@ -9,7 +9,7 @@ from hermes.agent import AgentDecision
 from hermes.book.agenda import REF_ALPHABET, REF_LENGTH, Offer
 from hermes.book.dates import DatePreference, validate_preference
 from hermes.config import get_settings
-from hermes.state import Action, DialogueState, OutstandingQuestion, is_ordinal_reply
+from hermes.state import Action, DialogueState, OutstandingQuestion, is_ordinal_reply, offer_reply_period
 from hermes.understand import exam_bot
 
 
@@ -106,6 +106,10 @@ def validate_proposal(
             raise ProposalError("no_live_offers")
         if is_ordinal_reply(text):
             offer = state.resolve_ordinal(text)
+            if offer is None:
+                raise ProposalError("invalid_slot_choice")
+        elif offer_reply_period(text):
+            offer = state.resolve_offer_period(text)
             if offer is None:
                 raise ProposalError("invalid_slot_choice")
         else:

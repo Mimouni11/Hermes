@@ -27,7 +27,9 @@ from typing import Any
 from hermes.book.dates import is_date_reply
 from hermes.config import get_settings
 from hermes.state import Action as BookingAction
-from hermes.state import DialogueState, OutstandingQuestion, appointment_reference, is_ordinal_reply
+from hermes.state import (
+    DialogueState, OutstandingQuestion, appointment_reference, is_ordinal_reply, offer_reply_period,
+)
 
 
 class Intent(str, Enum):
@@ -422,10 +424,15 @@ def classify(
             return decide(Intent.EXISTING_APPOINTMENT, Action.ROUTE, "reference_reply", True)
         if state.outstanding_question is OutstandingQuestion.DATE_PREFERENCE and is_date_reply(stripped):
             return decide(booking_intent, Action.ROUTE, "date_reply", True)
-        if ordinal and state.outstanding_question is OutstandingQuestion.SLOT_CHOICE and state.live_offers:
-            if state.resolve_ordinal(stripped) is not None:
+        if state.outstanding_question is OutstandingQuestion.SLOT_CHOICE and state.live_offers:
+            if ordinal and state.resolve_ordinal(stripped) is not None:
                 return decide(booking_intent, Action.ROUTE, "slot_choice", True)
-            return decide(booking_intent, Action.CLARIFY, "slot_choice_out_of_range", True)
+            if ordinal:
+                return decide(booking_intent, Action.CLARIFY, "slot_choice_out_of_range", True)
+            if offer_reply_period(stripped):
+                if state.resolve_offer_period(stripped) is not None:
+                    return decide(booking_intent, Action.ROUTE, "slot_choice", True)
+                return decide(booking_intent, Action.CLARIFY, "slot_choice_out_of_range", True)
 
     if is_too_short(stripped) or ordinal:
         return decide(Intent.OUT_OF_SCOPE, Action.REPHRASE,

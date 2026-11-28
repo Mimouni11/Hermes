@@ -102,12 +102,18 @@ def prepare_existing(state: DialogueState, text: str, suggested: Action) -> Book
 
 def _find_offers(exam_id: str, preference: DatePreference | None) -> list[agenda.Offer]:
     if preference is None or preference.start is None or preference.end is None:
-        return agenda.find_slots(exam_id, period=preference.period if preference else None)
+        period = preference.period if preference else None
+        offers = agenda.find_slots(exam_id, period=period, distinct_starts=True)
+        if period is None and len(offers) > 1 and all(offer.is_morning for offer in offers):
+            afternoon = agenda.find_slots(exam_id, period="après-midi", limit=1)
+            if afternoon:
+                offers[-1] = afternoon[0]
+        return offers
     offers: list[agenda.Offer] = []
     day = preference.start
     while day <= preference.end and len(offers) < 3:
         offers.extend(agenda.find_slots(exam_id, day=day, period=preference.period,
-                                        limit=3 - len(offers)))
+                                        limit=3 - len(offers), distinct_starts=True))
         day += timedelta(days=1)
     return offers
 

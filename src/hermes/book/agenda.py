@@ -42,6 +42,7 @@ import random
 import sqlite3
 import unicodedata
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -54,6 +55,21 @@ from hermes.config import project_root
 # --------------------------------------------------------------------------
 
 _PROJECT_ROOT = project_root()
+_FROZEN_TIME: ContextVar[datetime | None] = ContextVar("agenda_frozen_time", default=None)
+
+
+def current_time() -> datetime:
+    """Return agenda-local time, or the clock pinned by a replay."""
+    return _FROZEN_TIME.get() or datetime.now()
+
+
+@contextmanager
+def frozen_clock(moment: datetime) -> Iterator[None]:
+    token = _FROZEN_TIME.set(moment)
+    try:
+        yield
+    finally:
+        _FROZEN_TIME.reset(token)
 
 DEFAULT_DB_PATH = _PROJECT_ROOT / "data" / "processed" / "agenda.db"
 DEFAULT_EXAMS_CSV = _PROJECT_ROOT / "data" / "raw" / "exams.csv"
@@ -178,7 +194,7 @@ class Slot:
             return False
         if self.held_until is None:
             return True
-        return self.held_until > (now or datetime.now())
+        return self.held_until > (now or current_time())
 
 
 @dataclass(frozen=True)
@@ -474,7 +490,7 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
 
 
 def _migrate_slots(conn: sqlite3.Connection) -> None:
-    """Add the hold-ownership columns to a ``slots`` table that predates them.
+    """Add appointment links and hold metadata to older slot tables.
 
     ``CREATE TABLE IF NOT EXISTS`` leaves an existing table alone, so a database
     built before holds had an owner would otherwise be missing both columns.
@@ -482,6 +498,15 @@ def _migrate_slots(conn: sqlite3.Connection) -> None:
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(slots)")}
     if not existing:
         return
+    if "appointment_id" not in existing:
+        conn.execute("ALTER TABLE slots ADD COLUMN appointment_id INTEGER REFERENCES appointments(id)")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'appointments'").fetchone():
+            # The old schema stores the first slot on the appointment itself.
+            conn.execute(
+                "UPDATE slots SET appointment_id = ("
+                "SELECT id FROM appointments WHERE slot_id = slots.id AND status = 'confirmed'"
+                ") WHERE status = 'booked'"
+            )
     for column in ("call_id", "held_until"):
         if column not in existing:
             conn.execute(f"ALTER TABLE slots ADD COLUMN {column} TEXT")
@@ -497,7 +522,8 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> None:
                 "DROP TABLE IF EXISTS slots;"
                 "DROP TABLE IF EXISTS rooms;"
             )
-        _migrate_slots(conn)
+        with transaction(conn):
+            _migrate_slots(conn)
         conn.executescript(SCHEMA)
     finally:
         conn.close()
@@ -701,7 +727,7 @@ def _run_starting_at(
     The run is grown from each slot's own length, so the same exam takes two
     slots in a 25-minute room and five in a 10-minute one.
     """
-    moment = now or datetime.now()
+    moment = now or current_time()
     target = max(exam.duration_min, 1)
 
     rows = conn.execute(
@@ -797,7 +823,7 @@ def _claim(
     appointment already occupies. Re-stating it here is what makes the claim
     safe against a second caller slipping in after the check.
     """
-    moment = (now or datetime.now()).strftime(DT_FORMAT)
+    moment = (now or current_time()).strftime(DT_FORMAT)
     placeholders = ",".join("?" * len(slot_ids))
 
     conditions = [
@@ -899,6 +925,8 @@ def find_slots(
     day: date | datetime | str | None = None,
     period: str | None = None,
     limit: int = 3,
+    *,
+    distinct_starts: bool = False,
 ) -> list[Offer]:
     """Return up to ``limit`` windows this exam could actually be booked into.
 
@@ -928,7 +956,7 @@ def find_slots(
     # Fetch the available slots, then assemble runs — the hour filter is applied
     # to the run's start afterwards, so a window is never truncated at noon. An
     # expired hold is available again, and is offered like a free slot.
-    now = datetime.now().strftime(DT_FORMAT)
+    now = current_time().strftime(DT_FORMAT)
     sql = _SLOT_SELECT + (
         " WHERE r.modality = ? AND s.start > ?"
         " AND (s.status = 'free'"
@@ -950,11 +978,14 @@ def find_slots(
         return []
 
     offers: list[Offer] = []
+    seen_starts: set[datetime] = set()
     for run in _runs_for_duration(rows, exam.duration_min):
         first, last = run[0], run[-1]
-        hour = _parse_dt(first["start"]).hour
-        if not (start_hour <= hour < end_hour):
+        start = _parse_dt(first["start"])
+        if not (start_hour <= start.hour < end_hour) or (distinct_starts and start in seen_starts):
             continue
+        if distinct_starts:
+            seen_starts.add(start)
         offers.append(
             Offer(
                 exam_id=exam.id,
@@ -963,7 +994,7 @@ def find_slots(
                 room_id=first["room_id"],
                 room_name=first["room_name"],
                 modality=first["modality"],
-                start=_parse_dt(first["start"]),
+                start=start,
                 end=_parse_dt(last["end"]),
             )
         )
@@ -1025,7 +1056,7 @@ def hold_slot(
     conn = connect()
     try:
         with transaction(conn):
-            now = datetime.now()
+            now = current_time()
             held_until = now + timedelta(minutes=HOLD_TTL_MINUTES)
             for slot_id in wanted:
                 slot = _fetch_slot(conn, slot_id)
@@ -1152,7 +1183,7 @@ def confirm_booking(
     conn = connect()
     try:
         with transaction(conn):
-            now = datetime.now()
+            now = current_time()
             slot = _fetch_slot(conn, slot_id)
             _require_bookable(slot)
             check_slot_matches_exam(slot, exam)
@@ -1174,7 +1205,7 @@ def confirm_booking(
                     slot_id,
                     alias,
                     mask_phone(phone),
-                    datetime.now().strftime(DT_FORMAT),
+                    now.strftime(DT_FORMAT),
                 ),
             )
             _attach(conn, run_ids, int(cursor.lastrowid or 0))
@@ -1214,7 +1245,7 @@ def change_appointment(
     conn = connect()
     try:
         with transaction(conn):
-            now = datetime.now()
+            now = current_time()
             appointment = _fetch_appointment(conn, ref_code)
             if expected_slot_id is not None and appointment.slot_id != expected_slot_id:
                 raise AppointmentChanged("the appointment no longer has the confirmed original slot")

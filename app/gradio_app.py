@@ -6,8 +6,9 @@ quality gate's verdict and SNR, what Whisper actually heard and how confident
 it was, which intent rule fired, what the FAQ retrieved and at what score, and
 the reply Piper speaks.
 
-Four tabs:
+Five tabs:
 
+- **Appel complet** — dialogue multi-tour avec rendez-vous et réponses audio.
 - **Tour d'appel** — an audio file or the microphone goes in, a spoken reply
   comes out, and every panel in between is visible.
 - **Texte** — the same routing without speaking, for debugging retrieval.
@@ -15,14 +16,14 @@ Four tabs:
 - **Voix** — type a line and hear it, with the text expansion shown, because
   a reference code read as a word is a failure you can only hear.
 
-It wires the real modules rather than `pipeline.run_turn`, which does not
-exist yet. When WP6 lands, this switches to it and the panels stay.
+The complete-call tab uses the pipeline. The other tabs expose individual stages.
 
     python app/gradio_app.py
 """
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 import time
 import traceback
@@ -34,23 +35,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import gradio as gr  # noqa: E402
 
+from hermes import pipeline  # noqa: E402
+from hermes.book import agenda  # noqa: E402
 from hermes.listen import audio_quality, lexicon, stt  # noqa: E402
 from hermes.infra import embeddings, llm  # noqa: E402
 from hermes.guard import escalation  # noqa: E402
 from hermes.understand import exam_bot, faq_rag, intent_gate  # noqa: E402
 from hermes.speak import tts  # noqa: E402
 from hermes.config import get_settings  # noqa: E402
+from hermes.state import DialogueState  # noqa: E402
 from hermes.understand.intent_gate import Action, Intent  # noqa: E402
 
 #: What the agent says when the intent is one the pipeline cannot serve yet.
 NOT_BUILT_YET = {
     Intent.NEW_APPOINTMENT: (
         "J'ai bien compris que vous voulez un rendez-vous. La prise de "
-        "rendez-vous arrive à l'étape suivante du projet (WP6)."
+        "rendez-vous se fait dans l'onglet Appel complet."
     ),
     Intent.EXISTING_APPOINTMENT: (
-        "J'ai bien compris qu'il s'agit d'un rendez-vous existant. Cette "
-        "branche arrive à l'étape suivante du projet (WP6)."
+        "Pour modifier ou annuler un rendez-vous, ouvrez l'onglet Appel complet."
     ),
 }
 
@@ -508,6 +511,60 @@ EXAMPLES_EXAM = [
 ]
 
 
+def _call_messages(state: DialogueState) -> list[dict[str, str]]:
+    return [
+        {"role": "user" if turn.role == "caller" else "assistant", "content": turn.text}
+        for turn in state.turns
+    ]
+
+
+def _release_session(state: DialogueState | None) -> None:
+    if state is not None and not state.closed:
+        pipeline.end_call(state, outcome="session_closed")
+
+
+def start_demo_call(state: DialogueState | None) -> tuple:
+    try:
+        _release_session(state)
+    except (OSError, RuntimeError, sqlite3.Error):
+        return (state, gr.skip(), gr.skip(), "Impossible de fermer l'appel précédent.",
+                gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip())
+    state = pipeline.start_call()
+    return state, _call_messages(state), None, "Appel en cours", "", "", "", "", None
+
+
+def submit_demo_turn(
+    text: str, audio: str | None, speak: bool, use_llm: bool, state: DialogueState | None,
+) -> tuple:
+    if state is not None and (state.closed or state.escalated):
+        return (state, gr.skip(), gr.skip(), gr.skip(),
+                gr.skip(), gr.skip(), gr.skip(), "", None)
+    text = (text or "").strip()
+    if bool(text) == bool(audio):
+        return (state, gr.skip(), gr.skip(), "Envoyez un texte ou un enregistrement.",
+                gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip())
+    state = state or pipeline.start_call()
+    result = (pipeline.run_turn(audio, state, speak=speak, use_llm=use_llm) if audio
+              else pipeline.run_text_turn(text, state, speak=speak, use_llm=use_llm))
+    status = "Appel en cours"
+    if result.escalation:
+        status = "Transfert demandé. Cliquez sur **Nouvel appel** pour reprendre."
+    elif result.end_call:
+        status = "Appel terminé. Cliquez sur **Nouvel appel** pour reprendre."
+    if result.error == "qdrant_unavailable":
+        status = "Qdrant ne répond pas. Démarrez-le avec `docker compose up -d`, puis cliquez sur **Nouvel appel**."
+    elif result.error == "qdrant_collection_missing":
+        status = "L’index Qdrant est manquant. Construisez les index d’intentions et de FAQ, puis cliquez sur **Nouvel appel**."
+    elif result.error:
+        status += f" · {result.error}"
+    timing = "\n".join(f"- `{stage}` {value:.0f} ms" for stage, value in result.timings_ms.items())
+    return (
+        state, _call_messages(state), str(result.reply_audio.path) if result.reply_audio else None,
+        status, timing, render_gate(result.audio_report) if result.audio_report else "",
+        render_stt(result.transcript) if result.transcript else "", "", None,
+    )
+
+
 def build_ui() -> gr.Blocks:
     """Assemble the bench."""
     settings = get_settings()
@@ -518,6 +575,36 @@ def build_ui() -> gr.Blocks:
             "Chaque étape montre ce qu'elle a décidé : qualité audio, "
             "transcription, routage, FAQ, identification d’examen, réponse parlée."
         )
+
+        with gr.Tab("Appel complet"):
+            call_state = gr.State(value=None, time_to_live=1800, delete_callback=_release_session)
+            conversation = gr.Chatbot(
+                value=[{"role": "assistant", "content": pipeline.greeting()}],
+                label="Conversation", render_markdown=False, height=340,
+            )
+            status = gr.Markdown("Envoyez un premier message pour commencer.")
+            with gr.Row():
+                call_text = gr.Textbox(label="Message", placeholder="Je voudrais prendre rendez-vous…")
+                call_audio = gr.Audio(
+                    sources=["upload", "microphone"], type="filepath", label="Message audio",
+                )
+            with gr.Row():
+                call_speak = gr.Checkbox(value=False, label="Répondre en audio")
+                call_llm = gr.Checkbox(value=True, label="Utiliser le modèle")
+                call_send = gr.Button("Envoyer", variant="primary")
+                call_reset = gr.Button("Nouvel appel")
+            call_reply = gr.Audio(label="Réponse audio", type="filepath")
+            with gr.Accordion("Détails du dernier tour", open=False):
+                call_timing = gr.Markdown(label="Durées")
+                call_quality = gr.Markdown(label="Qualité")
+                call_transcript = gr.Markdown(label="Transcription")
+            outputs = [call_state, conversation, call_reply, status, call_timing,
+                       call_quality, call_transcript, call_text, call_audio]
+            inputs = [call_text, call_audio, call_speak, call_llm, call_state]
+            for event in (call_send.click, call_text.submit):
+                event(submit_demo_turn, inputs=inputs, outputs=outputs, concurrency_id="wp6-call")
+            call_reset.click(start_demo_call, inputs=[call_state], outputs=outputs,
+                             concurrency_id="wp6-call")
 
         with gr.Tab("Tour d'appel"):
             with gr.Row():
@@ -623,6 +710,7 @@ def main() -> int:
 
     settings = get_settings()
     print("hermes-voice bench")
+    agenda.init_db()
 
     if not vector_store.ping():
         print("  ! Qdrant is not answering — run: docker compose up -d")

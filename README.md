@@ -76,6 +76,22 @@ uv run python app/gradio_app.py
 uv run pytest
 ```
 
+Open **Appel complet** in Gradio for a multi-turn text or audio call. The tab
+uses the configured agenda. **Nouvel appel** clears the session and releases
+its pending hold.
+
+To replay the synthetic dialogues with local embeddings and temporary agenda
+and Qdrant databases, run:
+
+```powershell
+uv run python scripts/dialogues/eval_dialogues.py --local-index
+```
+
+Add `--live` to use the configured LLM. By default the replay exercises the
+deterministic fallback. Use `--case D001` to select a call or `--preview` to
+check the fixture without running it. A hand-written fixture can be supplied
+with `--fixture data/raw/dialogues_user.csv`.
+
 ## Layout
 
 | Path | What is in it |

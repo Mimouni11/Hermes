@@ -25,6 +25,8 @@ from enum import Enum
 from typing import Any
 
 from hermes.config import get_settings
+from hermes.state import Action as BookingAction
+from hermes.state import DialogueState, OutstandingQuestion, is_ordinal_reply
 
 
 class Intent(str, Enum):
@@ -336,17 +338,17 @@ def classify(
     lang: str | None = None,
     threshold: float | None = None,
     margin: float | None = None,
+    *,
+    state: DialogueState | None = None,
 ) -> IntentDecision:
     """Route one utterance to an intent, or mark it out of scope.
 
-    Three layers, cheapest and most certain first:
-
-    1. **too short** — "oui", "hmm" and "allô ?" cannot be classified by
-       similarity at all, and are rejected before anything is embedded;
-    2. **the deterministic medical rules**, before any routing. They catch the
+    1. **The deterministic medical rules**, before any routing. They catch the
        pacemaker and pregnancy questions the classifier leaks, and they cost
        nothing;
-    3. **scope**, from the nearest labelled example's cosine similarity. Below
+    2. **Contextual replies and the length guard**. A recognised answer to a
+       pending question skips similarity, as do short fillers and orphaned ordinals.
+    3. **Scope**, from the nearest labelled example's cosine similarity. Below
        τ the caller said something with no precedent in the corpus;
     4. **the classifier**, with an asymmetric floor: if `medical_question`
        clears :attr:`Settings.medical_probability_floor` the turn is medical
@@ -356,7 +358,7 @@ def classify(
        between classes, so the agent asks rather than acts;
     6. the always-transfer intents, then routing.
 
-    Layer 2 runs before scope on purpose. A medical emergency phrased in a way
+    Medical rules run before scope on purpose. A medical emergency phrased in a way
     the corpus has never seen is still a medical emergency, and "I don't
     recognise this" is not an acceptable answer to it.
     """
@@ -393,23 +395,35 @@ def classify(
             neighbours=found,
         )
 
-    # 1. Too short to mean anything on its own.
-    if is_too_short(stripped):
-        return decide(
-            Intent.OUT_OF_SCOPE, Action.REPHRASE,
-            "empty" if not stripped else "too_short", False,
-        )
-
-    # 2. The deterministic medical rules, before any routing. Tier B only:
+    # 1. The deterministic medical rules, before any routing. Tier B only:
     # these are the questions whose answer depends on the caller's own body,
     # device or history, and nothing may override them.
     from hermes.guard import escalation
 
-    rule = escalation.medical_rule_hit(stripped)
+    rule = escalation.medical_rule_hit(stripped) if stripped else None
     if rule:
         return decide(
             Intent.MEDICAL_QUESTION, Action.TRANSFER, f"medical_rule:{rule}", True,
         )
+
+    # 2. Only an answer matching the pending question bypasses retrieval.
+    ordinal = is_ordinal_reply(stripped)
+    if state is not None:
+        booking_intent = (Intent.EXISTING_APPOINTMENT
+                          if state.pending_action in (BookingAction.RESCHEDULE, BookingAction.CANCEL)
+                          else Intent.NEW_APPOINTMENT)
+        if state.resolve_confirmation(stripped) is not None:
+            return decide(booking_intent, Action.ROUTE, "confirmation_reply", True)
+        if state.expects_side_reply(stripped):
+            return decide(booking_intent, Action.ROUTE, "laterality_reply", True)
+        if ordinal and state.outstanding_question is OutstandingQuestion.SLOT_CHOICE and state.live_offers:
+            if state.resolve_ordinal(stripped) is not None:
+                return decide(booking_intent, Action.ROUTE, "slot_choice", True)
+            return decide(booking_intent, Action.CLARIFY, "slot_choice_out_of_range", True)
+
+    if is_too_short(stripped) or ordinal:
+        return decide(Intent.OUT_OF_SCOPE, Action.REPHRASE,
+                      "empty" if not stripped else "too_short", False)
 
     # 3. Scope, from the nearest labelled example.
     found = tuple(neighbours_for(stripped, top_k=top_k, lang=lang))
@@ -595,6 +609,8 @@ def reply_for(decision: IntentDecision) -> str:
     if decision.action is Action.REPHRASE:
         return OUT_OF_SCOPE_REPLY
     if decision.action is Action.CLARIFY:
+        if decision.reason == "slot_choice_out_of_range":
+            return "Quel créneau parmi ceux que je viens de vous proposer souhaitez-vous ?"
         return clarify_question(decision)
     if decision.action is Action.DECLINE:
         return DECLINE_REPLIES.get(decision.intent, DEFAULT_DECLINE_REPLY)

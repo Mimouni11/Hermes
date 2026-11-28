@@ -14,52 +14,16 @@ and the cost predictable. Nothing here talks to the network directly, that is
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from enum import Enum
+from dataclasses import dataclass
 from typing import Any
 
+from hermes.state import Action as Action
+from hermes.state import DialogueState as DialogueState
+from hermes.state import Turn as Turn
 from hermes.understand.exam_bot import MatchResult
 from hermes.understand.faq_rag import Retrieved
 from hermes.understand.frustration import FrustrationScore
 from hermes.understand.intent_gate import IntentDecision
-
-
-class Action(str, Enum):
-    """What the pipeline should do once the agent has spoken."""
-
-    ANSWER = "answer"
-    ASK = "ask"
-    CONFIRM = "confirm"
-    BOOK = "book"
-    RESCHEDULE = "reschedule"
-    CANCEL = "cancel"
-    OFFER_SLOTS = "offer_slots"
-    ESCALATE = "escalate"
-    REFUSE = "refuse"
-    END = "end"
-
-
-@dataclass
-class Turn:
-    """One exchange in the call history."""
-
-    role: str
-    text: str
-    intent: str | None = None
-    action: str | None = None
-
-
-@dataclass
-class DialogueState:
-    """What the agent has gathered so far across the call."""
-
-    call_id: str
-    turns: list[Turn] = field(default_factory=list)
-    slots: dict[str, Any] = field(default_factory=dict)
-    pending_action: Action | None = None
-    failed_matches: int = 0
-    audio_retries: int = 0
-    escalated: bool = False
 
 
 @dataclass(frozen=True)

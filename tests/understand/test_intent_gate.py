@@ -13,8 +13,13 @@ run of a model into the suite.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 
+from hermes.book.agenda import Offer
+from hermes.state import Action as BookingAction
+from hermes.state import DialogueState, OutstandingQuestion
 from hermes.understand import intent_gate
 from hermes.config import get_settings
 from hermes.understand.intent_gate import Action, Intent, Neighbour
@@ -133,6 +138,88 @@ def test_the_guard_reads_its_thresholds_from_config() -> None:
         assert intent_gate.is_too_short("un mot") is True
     finally:
         config.reset_settings()
+
+
+@pytest.fixture
+def booking_with_offers() -> DialogueState:
+    state = DialogueState("call")
+    state.set_offers(
+        Offer("EX075", str(hour), (str(hour),), "room", "Radio", "radiographie",
+              datetime(2026, 12, 3, hour), datetime(2026, 12, 3, hour, 5))
+        for hour in (9, 11, 14)
+    )
+    return state
+
+
+@pytest.mark.parametrize(("text", "action", "reason"), [
+    ("le deuxième", Action.ROUTE, "slot_choice"),
+    ("le dernier", Action.ROUTE, "slot_choice"),
+    ("le cinquième", Action.CLARIFY, "slot_choice_out_of_range"),
+    ("oui", Action.REPHRASE, "too_short"),
+    ("hmm", Action.REPHRASE, "too_short"),
+    ("urgence", Action.TRANSFER, "medical_rule:urgency"),
+    ("oui, mais j'ai un pacemaker, est-ce dangereux ?", Action.TRANSFER, "medical_rule:advice"),
+])
+def test_pending_slot_choice_routes_only_matching_replies(
+    booking_with_offers: DialogueState, text: str, action: Action, reason: str,
+) -> None:
+    original = booking_with_offers.live_offers
+    decision = intent_gate.classify(text, state=booking_with_offers)
+    assert decision.action is action
+    assert decision.reason == reason
+    assert booking_with_offers.live_offers == original
+
+
+@pytest.mark.parametrize(("text", "operation", "expected_intent", "confirmed"), [
+    ("oui", BookingAction.BOOK, Intent.NEW_APPOINTMENT, True),
+    ("oui c’est parfait", BookingAction.BOOK, Intent.NEW_APPOINTMENT, True),
+    ("parfait", BookingAction.RESCHEDULE, Intent.EXISTING_APPOINTMENT, True),
+    ("oui, annulez-le", BookingAction.CANCEL, Intent.EXISTING_APPOINTMENT, True),
+    ("non merci", BookingAction.CANCEL, Intent.EXISTING_APPOINTMENT, False),
+])
+def test_short_confirmation_returns_to_the_pending_operation(
+    text: str, operation: BookingAction, expected_intent: Intent, confirmed: bool,
+) -> None:
+    state = DialogueState("call", pending_action=operation,
+                          outstanding_question=OutstandingQuestion.CONFIRMATION)
+    decision = intent_gate.classify(text, state=state)
+    assert decision.intent is expected_intent
+    assert decision.action is Action.ROUTE
+    assert decision.reason == "confirmation_reply"
+    assert state.resolve_confirmation(text) is confirmed
+
+
+@pytest.mark.parametrize("text", ["oui", "le deuxième", "gauche"])
+def test_contextual_reply_without_pending_question_is_rephrased(text: str) -> None:
+    assert intent_gate.classify(text, state=DialogueState("call")).action is Action.REPHRASE
+
+
+def test_pending_laterality_accepts_a_short_side() -> None:
+    state = DialogueState("call", outstanding_question=OutstandingQuestion.LATERALITY)
+    decision = intent_gate.classify("le gauche", state=state)
+    assert (decision.intent, decision.action, decision.reason) == (
+        Intent.NEW_APPOINTMENT, Action.ROUTE, "laterality_reply"
+    )
+
+
+def test_faq_interruption_uses_normal_routing(
+    monkeypatch: pytest.MonkeyPatch, booking_with_offers: DialogueState,
+) -> None:
+    monkeypatch.setattr(intent_gate, "neighbours_for", lambda *args, **kwargs: [
+        Neighbour("Quels sont vos horaires ?", Intent.INFO, "fr", 1.0),
+    ])
+    monkeypatch.setattr(intent_gate, "predict_probabilities", lambda text: {Intent.INFO: 1.0})
+    decision = intent_gate.classify("Et quels sont vos horaires ?", state=booking_with_offers)
+    assert decision.intent is Intent.INFO
+    assert decision.action is Action.ROUTE
+    assert booking_with_offers.outstanding_question is OutstandingQuestion.SLOT_CHOICE
+
+
+def test_qualified_yes_does_not_confirm_an_operation() -> None:
+    state = DialogueState("call", pending_action=BookingAction.BOOK,
+                          outstanding_question=OutstandingQuestion.CONFIRMATION)
+    assert state.resolve_confirmation("oui mais plutôt jeudi") is None
+    assert state.resolve_confirmation("oui, annulez-le") is None
 
 
 # --------------------------------------------------------------------------

@@ -113,6 +113,15 @@ def parse_preference(text: str, *, today: date) -> DatePreference | None:
     return DatePreference(day, day, period) if day or period else None
 
 
+def is_date_reply(text: str) -> bool:
+    """Return whether a short utterance consists only of date or period terms."""
+    normalized = " ".join(strip_accents(text.casefold()).split())
+    if not (_DATE.search(normalized) or _PERIOD.search(normalized)):
+        return False
+    remaining = _PERIOD.sub("", _DATE.sub("", normalized))
+    return not remaining.strip(" ,.!?")
+
+
 def validate_preference(
     text: str,
     *,

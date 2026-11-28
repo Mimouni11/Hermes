@@ -6,9 +6,8 @@ The order is fixed, and each stage can short-circuit the ones after it:
 2. :mod:`hermes.listen.stt`            transcribe
 3. :mod:`hermes.guard.escalation`     emergency words? read the script, transfer, stop
 4. :mod:`hermes.understand.intent_gate`    route, or refuse as out of scope
-5. :mod:`hermes.understand.faq_rag` / :mod:`hermes.understand.exam_bot`  gather grounding for the intent
-6. :mod:`hermes.understand.frustration`    score the caller's patience — recorded only,
-   never acted on here; WP6's orchestrator owns what a level means
+5. :mod:`hermes.understand.frustration`    score frustration and apply the transfer policy
+6. :mod:`hermes.understand.faq_rag` / :mod:`hermes.understand.exam_bot`  gather grounding for the intent
 7. :mod:`hermes.agent`          one LLM call, JSON decision
 8. :mod:`hermes.guard.escalation`     re-check the rules against the decision
 9. :mod:`hermes.book.agenda`         carry out a booking, reschedule or cancellation
@@ -21,17 +20,35 @@ loops it over several clips for the end-to-end evaluation.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Any
+from uuid import uuid4
 
-from hermes.agent import AgentDecision, DialogueState
-from hermes.listen.audio_quality import AudioReport
+from qdrant_client.http.exceptions import ApiException
+
+from hermes import agent
+from hermes.agent import AgentDecision
+from hermes.book import agenda, booking
+from hermes.book.dates import DatePreferenceError
+from hermes.book.proposals import ProposalError, ValidatedProposal, validate_proposal
+from hermes.config import get_settings
+from hermes.guard import escalation
 from hermes.guard.escalation import Escalation
+from hermes.listen import lexicon
+from hermes.listen.audio_quality import AudioReport
+from hermes.listen.stt import Transcript
+from hermes.speak import tts
+from hermes.speak.tts import Speech
+from hermes.state import Action, DialogueState, OutstandingQuestion, Turn
+from hermes.understand import exam_bot, faq_rag, intent_gate
 from hermes.understand.frustration import FrustrationScore
 from hermes.understand.intent_gate import IntentDecision
-from hermes.listen.stt import Transcript
-from hermes.speak.tts import Speech
 
 
 @dataclass
@@ -52,33 +69,33 @@ class TurnResult:
     end_call: bool
     timings_ms: dict[str, float] = field(default_factory=dict)
     error: str | None = None
+    action: Action | None = None
 
 
 def score_frustration(text: str, lang: str = "fr") -> FrustrationScore:
-    """Stage 6: score the caller's patience. **Observation only.**
-
-    The result goes into `TurnResult.frustration` and the turn log, and
-    nothing in this module branches on it. Deciding what a `soft` or `hard`
-    level *does* — apologise and simplify, hand over, or hand over after two
-    consecutive soft hits — belongs to the WP6 orchestrator, which is the only
-    place with the dialogue state those rules need.
-
-    Kept deliberately thin so that when `run_turn` is implemented it has one
-    call to make and no policy to re-derive.
-    """
+    """Score the caller's frustration without mutating dialogue state."""
     from hermes.understand import frustration
 
     return frustration.detect(text, lang=lang)
 
 
 def start_call(caller_id: str | None = None) -> DialogueState:
-    """Open a call: new id, empty state, greeting logged."""
-    ...
+    """Open a call with a new ID and a greeting in its dialogue history."""
+    return DialogueState(call_id=uuid4().hex, turns=[Turn("agent", greeting())])
 
 
 def greeting() -> str:
     """Return the line the agent opens the call with."""
-    ...
+    return "Bonjour, vous êtes bien au centre d'imagerie. Comment puis-je vous aider ?"
+
+
+@contextmanager
+def _timed(result: TurnResult, stage: str) -> Iterator[None]:
+    started = perf_counter()
+    try:
+        yield
+    finally:
+        result.timings_ms[stage] = (perf_counter() - started) * 1000
 
 
 def run_turn(
@@ -94,9 +111,261 @@ def run_text_turn(
     text: str,
     state: DialogueState,
     speak: bool = False,
+    *,
+    today: date | None = None,
 ) -> TurnResult:
-    """Run a turn from typed text, skipping the audio stages."""
-    ...
+    """Route a typed turn and apply guarded appointment operations."""
+    result = TurnResult(
+        call_id=state.call_id,
+        turn_index=1 + sum(turn.role == "caller" for turn in state.turns),
+        audio_report=None, transcript=None, intent=None, frustration=None, decision=None,
+        escalation=None, reply_text="", reply_audio=None, appointment_id=None, end_call=False,
+    )
+    if state.escalated or state.closed:
+        result.end_call = True
+        return result
+
+    def finish(reply: str = "") -> TurnResult:
+        result.reply_text = reply
+        label = result.intent.intent.value if result.intent else None
+        state.turns.append(Turn("caller", text, intent=label))
+        if reply:
+            state.turns.append(Turn("agent", reply, action=result.action.value if result.action else None))
+            if speak:
+                try:
+                    with _timed(result, "tts"):
+                        result.reply_audio = tts.synthesise(reply)
+                except (OSError, RuntimeError) as exc:
+                    result.error = type(exc).__name__
+        return result
+
+    def transfer(reason: escalation.Reason, reply: str = intent_gate.DEFAULT_TRANSFER_REPLY,
+                 priority: escalation.Priority = escalation.Priority.NORMAL) -> TurnResult:
+        try:
+            end_call(state, outcome="transferred")
+        except (agenda.AgendaError, sqlite3.Error, OSError) as exc:
+            result.error = type(exc).__name__
+        state.escalated = True
+        result.end_call = True
+        result.action = Action.ESCALATE
+        result.escalation = Escalation(True, reason, priority, reply, None, True)
+        return finish(reply)
+
+    def finish_booking(reply: booking.BookingReply) -> TurnResult:
+        result.action = reply.action
+        result.appointment_id = reply.reference
+        result.end_call = state.closed
+        state.reset_retries()
+        return finish(reply.text)
+
+    def refresh_booking() -> TurnResult:
+        exam_id = state.slots.get("exam_id")
+        if not exam_id:
+            return transfer(escalation.Reason.SYSTEM_ERROR)
+        try:
+            with _timed(result, "agenda_refresh"):
+                refreshed = booking.refresh_offers(state, exam_id)
+            return finish_booking(refreshed)
+        except (agenda.AgendaError, sqlite3.Error, OSError) as exc:
+            result.error = type(exc).__name__
+            return transfer(escalation.Reason.SYSTEM_ERROR)
+
+    routed_text = text
+    try:
+        with _timed(result, "safety"):
+            rule = escalation.check_transcript(text)
+        if rule is None:
+            with _timed(result, "repair"):
+                repaired = lexicon.repair(text)
+            with _timed(result, "repaired_safety"):
+                rule = escalation.check_transcript(repaired.repaired, safety_flags=repaired.safety_flags)
+            routed_text = repaired.repaired
+        if rule:
+            state.record_frustration(None)
+            if rule == "urgency":
+                return transfer(escalation.Reason.MEDICAL_URGENCY,
+                                "Je vous passe immédiatement un collègue.",
+                                escalation.Priority.IMMEDIATE)
+            return transfer(escalation.Reason.MEDICAL_ADVICE,
+                            intent_gate.TRANSFER_REPLIES[intent_gate.Intent.MEDICAL_QUESTION])
+
+        pending = state.confirmation
+        if pending and state.resolve_confirmation(routed_text) is False:
+            with _timed(result, "agenda"):
+                booking.release_confirmation(state)
+            if pending.action is Action.CANCEL:
+                end_call(state, outcome="kept")
+                return finish_booking(booking.BookingReply(
+                    "D'accord, votre rendez-vous est maintenu.", Action.END,
+                ))
+            if pending.action is Action.RESCHEDULE:
+                state.pending_action = Action.RESCHEDULE
+            state.outstanding_question = OutstandingQuestion.DATE_PREFERENCE
+            return finish_booking(booking.BookingReply(
+                "D'accord. Quel autre jour ou moment vous conviendrait ?", Action.ASK,
+            ))
+
+        with _timed(result, "intent"):
+            intent = result.intent = intent_gate.classify(routed_text, lang="fr", state=state)
+        if intent.action is intent_gate.Action.TRANSFER:
+            state.record_frustration(None)
+            reason = (escalation.Reason.MEDICAL_ADVICE if intent.intent is intent_gate.Intent.MEDICAL_QUESTION
+                      else escalation.Reason.CALLER_REQUEST)
+            return transfer(reason, intent_gate.reply_for(intent))
+        if intent.action is intent_gate.Action.DECLINE:
+            state.record_frustration(None)
+            state.reset_retries()
+            return finish(intent_gate.reply_for(intent))
+
+        with _timed(result, "frustration"):
+            result.frustration = score_frustration(routed_text)
+        if state.record_frustration(result.frustration.level):
+            return transfer(escalation.Reason.FRUSTRATION)
+        if intent.action is intent_gate.Action.REPHRASE and state.record_retry():
+            return transfer(escalation.Reason.REPEATED_FAILURE)
+        if intent.action is not intent_gate.Action.ROUTE:
+            return finish(intent_gate.reply_for(intent))
+
+        faq_hits = None
+        exam_result = None
+        if intent.intent is intent_gate.Intent.INFO:
+            with _timed(result, "faq"):
+                faq_hits = faq_rag.search(routed_text)
+            if faq_hits and faq_hits[0].score < get_settings().faq_accept_threshold:
+                faq_hits = []
+        elif intent.intent is intent_gate.Intent.NEW_APPOINTMENT:
+            exam_text = None
+            if intent.reason == "routed":
+                exam_text = routed_text
+            elif intent.reason == "laterality_reply" and state.exam_request:
+                exam_text = f"{state.exam_request}. {routed_text}"
+            if exam_text is not None:
+                with _timed(result, "exam"):
+                    exam_result = exam_bot.identify(exam_text, repair=False, use_llm=False)
+            if exam_result and exam_result.needs_human:
+                return transfer(escalation.Reason.MEDICAL_ADVICE,
+                                exam_result.question or intent_gate.DEFAULT_TRANSFER_REPLY)
+    except (ApiException, OSError, RuntimeError, sqlite3.Error) as exc:
+        result.error = type(exc).__name__
+        return transfer(escalation.Reason.SYSTEM_ERROR)
+
+    with _timed(result, "agent"):
+        result.decision = agent.decide(
+            routed_text, state, intent=intent, faq_hits=faq_hits, exam_result=exam_result,
+            frustration=result.frustration, today=today,
+        )
+    decision = result.decision
+    existing = intent.intent is intent_gate.Intent.EXISTING_APPOINTMENT
+    if existing:
+        try:
+            with _timed(result, "appointment_lookup"):
+                setup = booking.prepare_existing(state, text, decision.action)
+        except (agenda.AgendaError, sqlite3.Error, OSError) as exc:
+            result.error = type(exc).__name__
+            return transfer(escalation.Reason.SYSTEM_ERROR)
+        if setup is not None:
+            return finish_booking(setup)
+
+    if existing or intent.intent is intent_gate.Intent.NEW_APPOINTMENT:
+        proposed = _booking_proposal(decision, routed_text, state, intent, exam_result)
+        if existing:
+            allowed = ((Action.CANCEL,) if state.pending_action is Action.CANCEL
+                       else (Action.OFFER_SLOTS, Action.HOLD, Action.RESCHEDULE))
+        else:
+            allowed = (Action.OFFER_SLOTS, Action.HOLD, Action.BOOK)
+        if proposed.action in allowed:
+            with _timed(result, "proposal_safety"):
+                rule = escalation.check_transcript(text, repaired=routed_text)
+            if rule:
+                return transfer(escalation.Reason.MEDICAL_URGENCY if rule == "urgency"
+                                else escalation.Reason.MEDICAL_ADVICE)
+            try:
+                with _timed(result, "agenda"):
+                    now = datetime.now()
+                    if today is not None:
+                        now = datetime.combine(today, now.time())
+                    last_day = agenda.last_bookable_day() or now.date()
+                    checked = validate_proposal(proposed, routed_text, state, exam_bot.get_index(),
+                                                now=now, last_day=last_day, exam_match=exam_result)
+                    if checked is not None:
+                        return finish_booking(apply_action(checked, state, existing=existing))
+            except ProposalError as exc:
+                if exc.reason == "exam_requires_transfer":
+                    return transfer(escalation.Reason.MEDICAL_ADVICE)
+                if exc.reason in ("expired_hold", "stale_offer"):
+                    return refresh_booking()
+                if exc.reason == "invalid_slot_choice":
+                    result.action = Action.ASK
+                    return finish("Quel créneau parmi ceux proposés souhaitez-vous ?")
+            except DatePreferenceError:
+                result.action = Action.ASK
+                return finish("Quel jour et quel moment vous conviendraient ?")
+            except (agenda.SlotUnavailable, agenda.SlotNotFound):
+                return refresh_booking()
+            except (agenda.AppointmentChanged, agenda.UnknownRefCode):
+                operation = state.pending_action
+                try:
+                    booking.reset_existing(state)
+                except (agenda.AgendaError, sqlite3.Error, OSError) as exc:
+                    result.error = type(exc).__name__
+                    return transfer(escalation.Reason.SYSTEM_ERROR)
+                state.pending_action = operation
+                state.outstanding_question = OutstandingQuestion.REFERENCE
+                result.action = Action.ASK
+                return finish("Ce rendez-vous a changé. Pouvez-vous redonner sa référence ?")
+            except (agenda.AgendaError, sqlite3.Error, OSError, RuntimeError) as exc:
+                result.error = type(exc).__name__
+                return transfer(escalation.Reason.SYSTEM_ERROR)
+            if not (exam_result and exam_result.question):
+                result.action = Action.ASK
+                return finish("Pouvez-vous préciser le rendez-vous que vous souhaitez ?")
+        if exam_result and exam_result.question:
+            if exam_result.reason is exam_bot.Reason.MISSING_SIDE:
+                state.exam_request = exam_text
+                state.outstanding_question = OutstandingQuestion.LATERALITY
+            result.action = Action.ASK
+            return finish(exam_result.question)
+        if existing and state.confirmation:
+            result.action = Action.ASK
+            return finish("Pouvez-vous confirmer si vous souhaitez effectuer ce changement ?")
+
+    if decision.fallback_reason:
+        if decision.action is Action.ANSWER:
+            state.reset_retries()
+        elif state.record_retry():
+            return transfer(escalation.Reason.REPEATED_FAILURE)
+        return finish(decision.reply)
+
+    if intent.intent is intent_gate.Intent.NEW_APPOINTMENT and decision.action is Action.ASK:
+        if exam_result and exam_result.status is exam_bot.Status.MATCHED and not state.confirmation:
+            state.slots["exam_id"] = exam_result.exam_id
+            state.outstanding_question = OutstandingQuestion.DATE_PREFERENCE
+        result.action = Action.ASK
+        return finish("Quel jour et quel moment vous conviendraient ?")
+    return finish()
+
+
+def _booking_proposal(
+    decision: AgentDecision, text: str, state: DialogueState, intent: IntentDecision,
+    exam_result: exam_bot.ExamMatch | None,
+) -> AgentDecision:
+    """Recover deterministic booking moves from clear caller input."""
+    if state.resolve_ordinal(text) is not None and decision.action is not Action.HOLD:
+        return replace(decision, action=Action.HOLD, slots={})
+    pending = state.confirmation
+    if pending and state.resolve_confirmation(text) is True and decision.action is not pending.action:
+        return replace(decision, action=pending.action, slots={})
+    waiting_to_search = (
+        intent.intent is intent_gate.Intent.EXISTING_APPOINTMENT
+        and state.pending_action is Action.RESCHEDULE and state.existing_appointment is not None
+        and not state.live_offers and pending is None
+    )
+    can_search_locally = bool(
+        decision.fallback_reason and exam_result and exam_result.status is exam_bot.Status.MATCHED
+    ) or intent.reason == "date_reply" or waiting_to_search
+    if can_search_locally and decision.action is not Action.OFFER_SLOTS:
+        return replace(decision, action=Action.OFFER_SLOTS, slots={})
+    return decision
 
 
 def run_call(
@@ -107,14 +376,21 @@ def run_call(
     ...
 
 
-def apply_action(decision: AgentDecision, state: DialogueState) -> str | None:
-    """Carry out a booking action against the agenda, returning any new id."""
-    ...
+def apply_action(
+    proposal: ValidatedProposal, state: DialogueState, *, existing: bool = False,
+) -> booking.BookingReply:
+    """Apply a booking proposal after validation."""
+    return booking.apply(proposal, state, existing=existing)
 
 
 def end_call(state: DialogueState, outcome: str) -> None:
-    """Close a call: write the summary record and release any resources."""
-    ...
+    """Close the call and release its outstanding hold, if any."""
+    booking.release_confirmation(state)
+    state.set_offers(())
+    state.outstanding_question = None
+    state.existing_appointment = None
+    state.pending_action = None
+    state.closed = True
 
 
 def warm_up() -> dict[str, Any]:

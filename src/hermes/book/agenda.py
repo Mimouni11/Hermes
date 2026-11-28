@@ -126,6 +126,10 @@ class UnknownRefCode(AgendaError):
     """No live appointment carries that reference code."""
 
 
+class AppointmentChanged(AgendaError):
+    """The appointment moved after its details were read back."""
+
+
 # --------------------------------------------------------------------------
 # Records
 # --------------------------------------------------------------------------
@@ -768,6 +772,14 @@ def _require_bookable(slot: Slot) -> None:
         raise SlotUnavailable(f"slot {slot.id} has status {slot.status!r}")
 
 
+def _require_live_hold(run: Sequence[Slot], call_id: str | None, now: datetime) -> None:
+    if not call_id or any(
+        part.start <= now or part.call_id != call_id or part.held_until is None
+        or not part.hold_is_live(now) for part in run
+    ):
+        raise SlotUnavailable("the appointment hold is no longer live for this call")
+
+
 def _claim(
     conn: sqlite3.Connection,
     slot_ids: Sequence[str],
@@ -960,6 +972,16 @@ def find_slots(
     return offers
 
 
+def last_bookable_day() -> date | None:
+    """Return the last date currently present in the agenda."""
+    conn = connect()
+    try:
+        last_start = conn.execute("SELECT MAX(start) FROM slots").fetchone()[0]
+        return _parse_dt(last_start).date() if last_start else None
+    finally:
+        conn.close()
+
+
 def get_slot(slot_id: str) -> Slot:
     """Look one slot up by id."""
     conn = connect()
@@ -973,7 +995,9 @@ def get_slot(slot_id: str) -> Slot:
 # Holds
 # --------------------------------------------------------------------------
 
-def hold_slot(slot_ids: str | Sequence[str], call_id: str) -> list[Slot]:
+def hold_slot(
+    slot_ids: str | Sequence[str], call_id: str, *, require_future: bool = False,
+) -> list[Slot]:
     """Reserve a window for one call while the caller decides.
 
     ``slot_ids`` is the whole window to hold — pass an :class:`Offer`'s
@@ -990,6 +1014,7 @@ def hold_slot(slot_ids: str | Sequence[str], call_id: str) -> list[Slot]:
 
     A hold is not a booking: it keeps the slots out of :func:`find_slots` until
     it is confirmed, released, or expires.
+    With ``require_future``, a window that has already started is refused.
     """
     wanted = [slot_ids] if isinstance(slot_ids, str) else list(slot_ids)
     if not wanted:
@@ -997,14 +1022,15 @@ def hold_slot(slot_ids: str | Sequence[str], call_id: str) -> list[Slot]:
     if not (call_id or "").strip():
         raise AgendaError("call_id is required to hold a slot")
 
-    now = datetime.now()
-    held_until = now + timedelta(minutes=HOLD_TTL_MINUTES)
-
     conn = connect()
     try:
         with transaction(conn):
+            now = datetime.now()
+            held_until = now + timedelta(minutes=HOLD_TTL_MINUTES)
             for slot_id in wanted:
                 slot = _fetch_slot(conn, slot_id)
+                if require_future and slot.start <= now:
+                    raise SlotUnavailable(f"slot {slot_id} has already started")
                 if slot.status == "booked":
                     raise SlotUnavailable(f"slot {slot_id} is already booked")
                 if slot.hold_is_live(now) and slot.call_id != call_id:
@@ -1099,6 +1125,8 @@ def confirm_booking(
     patient_alias: str,
     phone: str | None = None,
     call_id: str | None = None,
+    *,
+    require_live_hold: bool = False,
 ) -> str:
     """Book a window for an exam and return the appointment's reference code.
 
@@ -1112,6 +1140,7 @@ def confirm_booking(
     once it has expired the slot is bookable by anyone. Passing no ``call_id``
     books only slots that are free or whose holds have expired.
 
+    With ``require_live_hold``, every slot must still be held by this call.
     The whole check-and-claim runs in one ``BEGIN IMMEDIATE`` transaction, so a
     slot cannot be booked twice even if two calls arrive at once.
     """
@@ -1120,15 +1149,17 @@ def confirm_booking(
     if not alias:
         raise AgendaError("patient_alias is required")
 
-    now = datetime.now()
     conn = connect()
     try:
         with transaction(conn):
+            now = datetime.now()
             slot = _fetch_slot(conn, slot_id)
             _require_bookable(slot)
             check_slot_matches_exam(slot, exam)
 
             run = _run_starting_at(conn, slot, exam, call_id=call_id, now=now)
+            if require_live_hold:
+                _require_live_hold(run, call_id, now)
             run_ids = [part.id for part in run]
             _claim(conn, run_ids, call_id=call_id, now=now)
 
@@ -1165,6 +1196,9 @@ def change_appointment(
     ref_code: str,
     new_slot_id: str,
     call_id: str | None = None,
+    *,
+    expected_slot_id: str | None = None,
+    require_live_hold: bool = False,
 ) -> Appointment:
     """Move an appointment to another window, keeping the same reference code.
 
@@ -1173,13 +1207,20 @@ def change_appointment(
     move just as it blocks a fresh booking. The old slots are only freed once
     the new ones have been claimed, so a failed move leaves the appointment
     exactly as it was.
+
+    The guarded call path can require the original slot to match the one read
+    back to the caller and require this call to still hold the replacement run.
     """
-    now = datetime.now()
     conn = connect()
     try:
         with transaction(conn):
+            now = datetime.now()
             appointment = _fetch_appointment(conn, ref_code)
+            if expected_slot_id is not None and appointment.slot_id != expected_slot_id:
+                raise AppointmentChanged("the appointment no longer has the confirmed original slot")
             if appointment.slot_id == new_slot_id:
+                if require_live_hold:
+                    raise SlotUnavailable("the replacement must be a different live hold")
                 return appointment
 
             exam = get_exam(appointment.exam_id)
@@ -1196,6 +1237,8 @@ def change_appointment(
                 own_appointment_id=appointment.id,
                 now=now,
             )
+            if require_live_hold:
+                _require_live_hold(run, call_id, now)
             run_ids = [part.id for part in run]
 
             _claim(
@@ -1211,17 +1254,19 @@ def change_appointment(
                 "UPDATE appointments SET slot_id = ? WHERE id = ?",
                 (new_slot_id, appointment.id),
             )
-        return _fetch_appointment(conn, ref_code)
+            return _fetch_appointment(conn, ref_code)
     finally:
         conn.close()
 
 
-def cancel_appointment(ref_code: str) -> Appointment:
-    """Cancel an appointment and put every slot it held back on offer."""
+def cancel_appointment(ref_code: str, *, expected_slot_id: str | None = None) -> Appointment:
+    """Cancel an appointment after an optional original-slot check in the transaction."""
     conn = connect()
     try:
         with transaction(conn):
             appointment = _fetch_appointment(conn, ref_code)
+            if expected_slot_id is not None and appointment.slot_id != expected_slot_id:
+                raise AppointmentChanged("the appointment no longer has the confirmed original slot")
             conn.execute(
                 "UPDATE appointments SET status = 'cancelled' WHERE id = ?",
                 (appointment.id,),

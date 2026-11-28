@@ -24,9 +24,10 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from hermes.book.dates import is_date_reply
 from hermes.config import get_settings
 from hermes.state import Action as BookingAction
-from hermes.state import DialogueState, OutstandingQuestion, is_ordinal_reply
+from hermes.state import DialogueState, OutstandingQuestion, appointment_reference, is_ordinal_reply
 
 
 class Intent(str, Enum):
@@ -416,6 +417,11 @@ def classify(
             return decide(booking_intent, Action.ROUTE, "confirmation_reply", True)
         if state.expects_side_reply(stripped):
             return decide(booking_intent, Action.ROUTE, "laterality_reply", True)
+        if (state.outstanding_question is OutstandingQuestion.REFERENCE
+                and appointment_reference(stripped, expecting_reference=True)):
+            return decide(Intent.EXISTING_APPOINTMENT, Action.ROUTE, "reference_reply", True)
+        if state.outstanding_question is OutstandingQuestion.DATE_PREFERENCE and is_date_reply(stripped):
+            return decide(booking_intent, Action.ROUTE, "date_reply", True)
         if ordinal and state.outstanding_question is OutstandingQuestion.SLOT_CHOICE and state.live_offers:
             if state.resolve_ordinal(stripped) is not None:
                 return decide(booking_intent, Action.ROUTE, "slot_choice", True)

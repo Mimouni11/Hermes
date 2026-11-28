@@ -14,7 +14,21 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, replace
+from datetime import time
 from pathlib import Path
+
+#: Centre hours by weekday (Monday = 0). A missing day is closed.
+CENTRE_OPENING_HOURS: dict[int, tuple[time, time]] = {
+    0: (time(8), time(18)),
+    1: (time(8), time(18)),
+    2: (time(8), time(18)),
+    3: (time(8), time(18)),
+    4: (time(8), time(18)),
+    5: (time(8), time(13)),
+}
+
+RETRY_TRANSFER_THRESHOLD = 2
+SOFT_FRUSTRATION_TRANSFER_THRESHOLD = 2
 
 # --------------------------------------------------------------------------
 # Paths

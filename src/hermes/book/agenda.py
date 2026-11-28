@@ -862,7 +862,7 @@ def _unique_ref_code(conn: sqlite3.Connection, attempts: int = 50) -> str:
 # Availability
 # --------------------------------------------------------------------------
 
-def _period_bounds(period: str | None) -> tuple[int, int]:
+def period_bounds(period: str | None) -> tuple[int, int]:
     """Translate a spoken period into an (inclusive, exclusive) hour range."""
     if period is None:
         return 0, 24
@@ -907,7 +907,7 @@ def find_slots(
     """
     exam = get_exam(exam_id)
 
-    start_hour, end_hour = _period_bounds(period)
+    start_hour, end_hour = period_bounds(period)
     if exam.requires_fasting:
         end_hour = min(end_hour, FASTING_CUTOFF_HOUR)
     if start_hour >= end_hour or limit <= 0:

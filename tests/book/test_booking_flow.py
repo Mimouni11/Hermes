@@ -111,18 +111,12 @@ def test_slot_choice_after_faq_keeps_the_exam_and_offers(
         pytest.fail("an FAQ or a slot choice must not restart exam identification")
 
     monkeypatch.setattr(exam_bot, "identify", no_exam_lookup)
-    classify = intent_gate.classify
-
-    def route(text: str, **kwargs: Any) -> intent_gate.IntentDecision:
-        if text == faq or text == "Je préfère le créneau du milieu.":
-            intent = intent_gate.Intent.INFO if text == faq else intent_gate.Intent.NEW_APPOINTMENT
-            return intent_gate.IntentDecision(
-                intent, intent_gate.Action.ROUTE, 1, 1, 1, None, True, "routed", {}, {}, (),
-            )
-        return classify(text, **kwargs)
+    def no_intent_classifier(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("an active booking must bypass the general classifier")
 
     def complete(prompt: str, **kwargs: Any) -> llm.Completion:
         context = json.loads(prompt)
+        assert context["needs_intent_review"]
         assert context["known_slots"]["exam_id"] == "EX034"
         assert [offer["index"] for offer in context["offers"]] == [1, 2, 3]
         assert "exam" not in context
@@ -138,7 +132,7 @@ def test_slot_choice_after_faq_keeps_the_exam_and_offers(
             assert {"role": "agent", "text": entry.answer} in context["history"]
         return llm.Completion(json.dumps(payload), "test", "test", None, None, 0.1, False)
 
-    monkeypatch.setattr(intent_gate, "classify", route)
+    monkeypatch.setattr(intent_gate, "classify", no_intent_classifier)
     monkeypatch.setattr(llm, "complete", complete)
     assert pipeline.run_text_turn(faq, booking_call).reply_text == entry.answer
     assert booking_call.live_offers == offers
@@ -218,14 +212,21 @@ def test_caller_can_correct_a_yes_before_booking(
     offer = _choose_last(booking_call)
 
     def unexpected(*args: Any, **kwargs: Any) -> None:
-        pytest.fail("an explicit withdrawal should be resolved in the pending confirmation")
+        pytest.fail("an explicit withdrawal must bypass the general classifier")
 
     monkeypatch.setattr(intent_gate, "classify", unexpected)
-    monkeypatch.setattr(llm, "complete", unexpected)
+    prompts = []
+
+    def complete(prompt: str, **kwargs: Any) -> llm.Completion:
+        prompts.append(json.loads(prompt))
+        raise llm.LLMTimeout("test")
+
+    monkeypatch.setattr(llm, "complete", complete)
     result = pipeline.run_text_turn(
         "Oui… enfin non, je viens de voir que je travaille à cette heure-là.", booking_call,
     )
     assert result.action is Action.ASK and result.appointment_id is None
+    assert len(prompts) == 1 and prompts[0]["outstanding_question"] == "confirmation"
     assert result.escalation is None and booking_call.confirmation is None
     assert booking_call.outstanding_question is OutstandingQuestion.DATE_PREFERENCE
     assert all(agenda.get_slot(slot_id).status == "free" for slot_id in offer.slot_ids)

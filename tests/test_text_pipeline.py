@@ -13,7 +13,7 @@ from qdrant_client.http.exceptions import ResponseHandlingException
 from hermes import pipeline
 from hermes.guard.escalation import Priority, Reason
 from hermes.infra import llm
-from hermes.state import Action
+from hermes.state import Action, OutstandingQuestion
 from hermes.understand import exam_bot, faq_rag, intent_gate
 
 
@@ -110,6 +110,20 @@ def test_hard_frustration_skips_retrieval_and_completion(
     monkeypatch.setattr(faq_rag, "search", _unexpected)
     monkeypatch.setattr(llm, "complete", _unexpected)
     result = pipeline.run_text_turn("Vous me faites perdre mon temps !", pipeline.start_call())
+    assert result.escalation is not None and result.escalation.reason is Reason.FRUSTRATION
+
+
+def test_hard_frustration_interrupts_an_active_booking(
+    monkeypatch: pytest.MonkeyPatch, route_text: Callable[..., None],
+) -> None:
+    state = pipeline.start_call()
+    state.outstanding_question = OutstandingQuestion.DATE_PREFERENCE
+    monkeypatch.setattr(intent_gate, "classify", _unexpected)
+    monkeypatch.setattr(pipeline, "score_frustration",
+                        lambda text: pipeline.FrustrationScore(1.0, "hard", "test"))
+    monkeypatch.setattr(faq_rag, "search", _unexpected)
+    monkeypatch.setattr(llm, "complete", _unexpected)
+    result = pipeline.run_text_turn("Vous me faites perdre mon temps !", state)
     assert result.escalation is not None and result.escalation.reason is Reason.FRUSTRATION
 
 

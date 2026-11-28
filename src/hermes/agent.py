@@ -85,9 +85,10 @@ tiens compte de ce changement avant de proposer une opération.
   mentionnés par le patient. Si frustration vaut soft, excuse-toi brièvement
   et simplifie la prochaine étape.
 - Si needs_intent_review est vrai, utilise la question en attente et les
-  offres pour interpréter la demande. Donne proposed_intent si tu peux
-  l'établir. Si un détail manque, propose ask. Si tu ne comprends pas
-  suffisamment la demande, propose ask sans inventer d'intention.
+  offres pour interpréter la demande. Quand une question de réservation
+  est en attente, vérifie d'abord si le patient y répond, corrige sa demande
+  ou pose une question à part. Donne proposed_intent si tu peux l'établir.
+  Si un détail manque ou si la demande reste incertaine, propose ask.
 
 Retourne uniquement un objet JSON qui respecte le schéma suivant. Omet les
 préférences inconnues ou mets-les à null. Hors réponse FAQ, answerable est null.
@@ -257,26 +258,39 @@ def decide(
     *,
     today: date | None = None,
     use_llm: bool = True,
+    trace: dict[str, Any] | None = None,
 ) -> AgentDecision:
     """Make one completion attempt and return its proposal or a local fallback."""
     intent_label = intent.intent.value if intent else Intent.UNKNOWN.value
     failure = "offline"
     if use_llm:
         prompt = build_prompt(text, state, intent, faq_hits, exam_result, frustration, today=today)
+        system = system_prompt()
+        timeout = get_settings().llm_timeout_s
+        if trace is not None:
+            trace.update(system=system, prompt=prompt, timeout_s=timeout)
         try:
             completion = llm.complete(
-                prompt, system=system_prompt(), temperature=0.0, json_mode=True,
-                use_cache=False, timeout=get_settings().llm_timeout_s,
+                prompt, system=system, temperature=0.0, json_mode=True,
+                use_cache=False, timeout=timeout,
             )
         except llm.LLMTimeout:
             failure = "timeout"
         except llm.LLMError as exc:
             failure = "rate_limited" if getattr(exc.__cause__, "code", None) == 429 else "provider_error"
         else:
+            if trace is not None:
+                trace.update(raw_response=completion.text, model=completion.model, backend=completion.backend,
+                             prompt_tokens=completion.prompt_tokens, completion_tokens=completion.completion_tokens)
             if completion.text.strip():
-                return replace(parse_response(completion.text), intent=intent_label)
+                parsed = parse_response(completion.text)
+                if trace is not None:
+                    trace["outcome"] = parsed.fallback_reason or "parsed"
+                return replace(parsed, intent=intent_label)
             failure = "empty_response"
 
+    if trace is not None:
+        trace["outcome"] = failure
     fallback = replace(fallback_decision(failure), intent=intent_label)
     if intent and intent.intent is Intent.INFO and faq_hits and fallback_is_safe(faq_hits):
         hit = faq_hits[0]

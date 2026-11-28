@@ -25,7 +25,7 @@ import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 from time import perf_counter
@@ -75,6 +75,7 @@ class TurnResult:
     error: str | None = None
     action: Action | None = None
     exam_id: str | None = None
+    trace: dict[str, Any] | None = None
 
 
 def score_frustration(text: str, lang: str = "fr") -> FrustrationScore:
@@ -103,12 +104,31 @@ def _timed(result: TurnResult, stage: str) -> Iterator[None]:
         result.timings_ms[stage] = (perf_counter() - started) * 1000
 
 
-def _turn_result(state: DialogueState) -> TurnResult:
+def _booking_snapshot(state: DialogueState) -> dict[str, Any]:
+    return {
+        "outstanding_question": state.outstanding_question,
+        "pending_action": state.pending_action,
+        "known_slots": {key: state.slots[key] for key in ("exam_id", "day", "period", "reference")
+                        if key in state.slots},
+        "offers": [asdict(offer) for offer in state.live_offers],
+        "confirmation": asdict(state.confirmation) if state.confirmation else None,
+        "retry_counts": {"audio": state.audio_retries, "other": state.failed_matches,
+                         "soft_frustration": state.consecutive_soft_hits},
+    }
+
+
+def _record(result: TurnResult, stage: str, **data: Any) -> None:
+    if result.trace is not None:
+        result.trace[stage] = data
+
+
+def _turn_result(state: DialogueState, *, trace_enabled: bool = False) -> TurnResult:
     return TurnResult(
         call_id=state.call_id, turn_index=1 + sum(turn.role == "caller" for turn in state.turns),
         audio_report=None, transcript=None, intent=None, frustration=None, decision=None,
         escalation=None, reply_text="", reply_audio=None, appointment_id=None,
         end_call=state.escalated or state.closed, exam_id=state.slots.get("exam_id"),
+        trace={"booking_before": _booking_snapshot(state)} if trace_enabled else None,
     )
 
 
@@ -126,6 +146,12 @@ def _finish_turn(
                     result.reply_audio = tts.synthesise(reply)
             except (OSError, RuntimeError) as exc:
                 result.error = type(exc).__name__
+    if result.trace is not None:
+        _record(result, "result", action=result.action, reply=reply, reference=result.appointment_id,
+                end_call=result.end_call, error=result.error,
+                escalation=asdict(result.escalation) if result.escalation else None,
+                tts_backend=result.reply_audio.backend if result.reply_audio else None)
+        result.trace["booking_after"] = _booking_snapshot(state)
     return result
 
 
@@ -153,9 +179,10 @@ def run_turn(
     speak: bool = True,
     *,
     use_llm: bool = True,
+    trace_enabled: bool = False,
 ) -> TurnResult:
     """Check and transcribe audio, then use the same turn pipeline as typed text."""
-    result = _turn_result(state)
+    result = _turn_result(state, trace_enabled=trace_enabled)
     if result.end_call:
         return result
     retry = "Je n'ai pas bien entendu. Pouvez-vous répéter, s'il vous plaît ?"
@@ -163,10 +190,14 @@ def run_turn(
         with _timed(result, "audio_quality"):
             samples, rate = audio_quality.load_audio(audio_path)
             result.audio_report = audio_quality.check_samples(samples, rate)
+        if result.trace is not None:
+            _record(result, "audio_quality", **asdict(result.audio_report))
         if not result.audio_report.is_acceptable:
             return _retry_audio(result, state, audio_quality.retry_prompt(result.audio_report), speak)
         with _timed(result, "stt"):
             result.transcript = stt.transcribe_samples(samples, rate)
+        _record(result, "stt", text=result.transcript.text, confidence=result.transcript.confidence,
+                backend=result.transcript.backend, minimum_confidence=get_settings().min_confidence)
     except (OSError, RuntimeError, ValueError) as exc:
         result.error = type(exc).__name__
         return _retry_audio(result, state, retry, speak)
@@ -174,10 +205,13 @@ def run_turn(
     if (stt.is_empty(transcript) or not math.isfinite(transcript.confidence)
             or transcript.confidence < get_settings().min_confidence):
         return _retry_audio(result, state, retry, speak)
-    routed = run_text_turn(transcript.text, state, speak=speak, use_llm=use_llm)
+    routed = run_text_turn(transcript.text, state, speak=speak, use_llm=use_llm,
+                           trace_enabled=trace_enabled)
     routed.audio_report = result.audio_report
     routed.transcript = transcript
     routed.timings_ms = {**result.timings_ms, **routed.timings_ms}
+    if result.trace is not None and routed.trace is not None:
+        routed.trace = {**result.trace, **routed.trace}
     return routed
 
 
@@ -188,14 +222,17 @@ def run_text_turn(
     *,
     today: date | None = None,
     use_llm: bool = True,
+    trace_enabled: bool = False,
 ) -> TurnResult:
     """Route a typed turn and apply guarded appointment operations."""
-    result = _turn_result(state)
+    result = _turn_result(state, trace_enabled=trace_enabled)
     if result.end_call:
         return result
 
     def finish(reply: str = "") -> TurnResult:
         result.exam_id = result.exam_id or state.slots.get("exam_id")
+        if result.intent and result.trace is not None:
+            _record(result, "final_routing", **asdict(result.intent))
         if reply and result.frustration and result.frustration.level == "soft" and not result.end_call:
             reply = "Je suis désolé pour l'attente. " + reply
         return _finish_turn(result, state, text, reply, speak)
@@ -242,31 +279,14 @@ def run_text_turn(
         try:
             with _timed(result, "agenda_refresh"):
                 refreshed = booking.refresh_offers(state, exam_id)
+            _record(result, "agenda_refresh", exam_id=exam_id, action=refreshed.action)
             return finish_booking(refreshed)
         except (agenda.AgendaError, sqlite3.Error, OSError) as exc:
             result.error = type(exc).__name__
             return transfer(escalation.Reason.SYSTEM_ERROR)
 
-    routed_text = text
-    try:
-        with _timed(result, "safety"):
-            rule = escalation.check_transcript(text)
-        if rule is None:
-            with _timed(result, "repair"):
-                repaired = lexicon.repair(text)
-            with _timed(result, "repaired_safety"):
-                rule = escalation.check_transcript(repaired.repaired, safety_flags=repaired.safety_flags)
-            routed_text = repaired.repaired
-        if rule:
-            state.record_frustration(None)
-            if rule == "urgency":
-                return transfer(escalation.Reason.MEDICAL_URGENCY,
-                                "Je vous passe immédiatement un collègue.",
-                                escalation.Priority.IMMEDIATE)
-            return transfer(escalation.Reason.MEDICAL_ADVICE,
-                            intent_gate.TRANSFER_REPLIES[intent_gate.Intent.MEDICAL_QUESTION])
-
-        if _CALL_EXIT.search(routed_text.strip()):
+    def apply_caller_boundary() -> TurnResult | None:
+        if caller_exit:
             end_call(state, outcome="caller_left")
             result.action, result.end_call = Action.END, True
             return finish("D'accord. Au revoir.")
@@ -286,9 +306,52 @@ def run_text_turn(
             return finish_booking(booking.BookingReply(
                 "D'accord. Quel autre jour ou moment vous conviendrait ?", Action.ASK,
             ))
+        return None
 
+    routed_text = text
+    try:
+        with _timed(result, "safety"):
+            rule = escalation.check_transcript(text)
+        _record(result, "safety", source="original", rule=rule)
+        if rule is None:
+            with _timed(result, "repair"):
+                repaired = lexicon.repair(text)
+            with _timed(result, "repaired_safety"):
+                rule = escalation.check_transcript(repaired.repaired, safety_flags=repaired.safety_flags)
+            _record(result, "safety", source="repaired", rule=rule)
+            if result.trace is not None:
+                _record(result, "repair", **asdict(repaired))
+            routed_text = repaired.repaired
+        if rule:
+            state.record_frustration(None)
+            if rule == "urgency":
+                return transfer(escalation.Reason.MEDICAL_URGENCY,
+                                "Je vous passe immédiatement un collègue.",
+                                escalation.Priority.IMMEDIATE)
+            return transfer(escalation.Reason.MEDICAL_ADVICE,
+                            intent_gate.TRANSFER_REPLIES[intent_gate.Intent.MEDICAL_QUESTION])
+
+        caller_exit = bool(_CALL_EXIT.search(routed_text.strip()))
+        usable = routed_text.casefold().strip(" .?!") not in ("", "hmm", "euh", "allô", "allo")
+        active_context = use_llm and state.outstanding_question is not None and usable
+        context_hint = None
         with _timed(result, "intent"):
-            intent = result.intent = intent_gate.classify(routed_text, lang="fr", state=state)
+            if active_context:
+                context_hint = intent_gate.booking_reply(routed_text, state)
+                intent = intent_gate.IntentDecision(
+                    intent_gate.Intent.UNKNOWN, intent_gate.Action.CLARIFY, 0, 0, 0,
+                    None, True, "active_booking", {}, {}, (),
+                )
+            else:
+                boundary = apply_caller_boundary()
+                if boundary is not None:
+                    return boundary
+                intent = intent_gate.classify(routed_text, lang="fr", state=state)
+            result.intent = intent
+        if result.trace is not None:
+            _record(result, "intent_gate", classifier_bypassed=active_context,
+                    verdict=asdict(intent),
+                    contextual_fallback=asdict(context_hint) if context_hint else None)
         folded = exam_bot.fold(routed_text)
         mentions_exam = bool(exam_bot.modalities_in(folded))
         pending_choice = state.outstanding_question in (
@@ -307,6 +370,8 @@ def run_text_turn(
             return transfer(reason, intent_gate.reply_for(intent))
         with _timed(result, "frustration"):
             result.frustration = score_frustration(routed_text)
+        if result.trace is not None:
+            _record(result, "frustration", **asdict(result.frustration))
         if state.record_frustration(result.frustration.level):
             return transfer(escalation.Reason.FRUSTRATION)
         if intent.action is intent_gate.Action.DECLINE:
@@ -331,27 +396,43 @@ def run_text_turn(
 
         faq_hits = None
         exam_result = None
-        mentions_exam = review_intent and mentions_exam
-        if intent.intent is intent_gate.Intent.INFO or (review_intent and (
-            intent.runner_up is intent_gate.Intent.INFO
-            or intent.intent in (intent_gate.Intent.UNKNOWN, intent_gate.Intent.OUT_OF_SCOPE)
-        )):
+        explicit_exam = mentions_exam or bool(_EXAM_CORRECTION.search(folded))
+        needs_faq = (
+            context_hint is None and not caller_exit and not explicit_exam if active_context
+            else intent.intent is intent_gate.Intent.INFO or (review_intent and (
+                intent.runner_up is intent_gate.Intent.INFO
+                or intent.intent in (intent_gate.Intent.UNKNOWN, intent_gate.Intent.OUT_OF_SCOPE)
+            ))
+        )
+        if needs_faq:
+            lookup_error = None
             with _timed(result, "faq"):
-                faq_hits = faq_rag.search(routed_text)
+                try:
+                    faq_hits = faq_rag.search(routed_text)
+                except (ApiException, OSError, RuntimeError) as exc:
+                    lookup_error = type(exc).__name__
+                    if not active_context:
+                        raise
+            if result.trace is not None:
+                _record(result, "faq", query=routed_text, hits=[asdict(hit) for hit in (faq_hits or [])],
+                        threshold=get_settings().faq_accept_threshold, error=lookup_error)
             if faq_hits and faq_hits[0].score < get_settings().faq_accept_threshold:
                 faq_hits = []
-        if intent.intent is intent_gate.Intent.NEW_APPOINTMENT or mentions_exam:
-            exam_text = None
-            if intent.reason == "routed" or mentions_exam:
-                exam_text = routed_text
-            elif intent.reason == "laterality_reply" and state.exam_request:
+        exam_text = None
+        if intent.reason == "laterality_reply" or (context_hint and context_hint.reason == "laterality_reply"):
+            if state.exam_request:
                 exam_text = f"{state.exam_request}. {routed_text}"
-            if exam_text is not None:
-                with _timed(result, "exam"):
-                    exam_result = exam_bot.identify(exam_text, repair=False, use_llm=False)
-                if exam_result.exam_id:
-                    result.exam_id = exam_result.exam_id
-            if exam_result and exam_result.needs_human:
+        elif (intent.intent is intent_gate.Intent.NEW_APPOINTMENT and intent.reason == "routed"
+              or review_intent and explicit_exam and not caller_exit):
+            exam_text = routed_text
+        if exam_text is not None:
+            with _timed(result, "exam"):
+                exam_result = exam_bot.identify(exam_text, repair=False, use_llm=False)
+            if result.trace is not None:
+                _record(result, "exam", query=exam_text, match=asdict(exam_result), use_llm=False)
+            if exam_result.exam_id:
+                result.exam_id = exam_result.exam_id
+            if exam_result.needs_human:
                 result.exam_id = exam_result.exam_id
                 return transfer(escalation.Reason.MEDICAL_ADVICE,
                                 exam_result.question or intent_gate.DEFAULT_TRANSFER_REPLY)
@@ -365,12 +446,34 @@ def run_text_turn(
         result.error = type(exc).__name__
         return transfer(escalation.Reason.SYSTEM_ERROR)
 
+    model_trace: dict[str, Any] | None = None
+    if result.trace is not None:
+        model_trace = result.trace["model"] = {}
     with _timed(result, "agent"):
         result.decision = agent.decide(
             routed_text, state, intent=intent, faq_hits=faq_hits, exam_result=exam_result,
             frustration=result.frustration, today=today or agenda.current_time().date(), use_llm=use_llm,
+            trace=model_trace,
         )
     decision = result.decision
+    _record(result, "proposal", action=decision.action, slots=decision.slots, reply=decision.reply,
+            proposed_intent=decision.raw.get("proposed_intent"), answerable=decision.answerable,
+            used_faq_ids=decision.used_faq_ids, fallback=decision.fallback_reason)
+    if active_context:
+        try:
+            boundary = apply_caller_boundary()
+        except (agenda.AgendaError, OSError, sqlite3.Error) as exc:
+            result.error = type(exc).__name__
+            return transfer(escalation.Reason.SYSTEM_ERROR)
+        if boundary is not None:
+            return boundary
+        if context_hint and context_hint.action is intent_gate.Action.CLARIFY:
+            result.intent = context_hint
+            result.action = Action.ASK
+            return finish(intent_gate.reply_for(context_hint))
+        if context_hint and (decision.fallback_reason or decision.action is Action.ASK):
+            intent = result.intent = context_hint
+            review_intent = False
     if review_intent:
         proposed_intent = intent_gate.Intent.from_label(decision.raw.get("proposed_intent", ""))
         if proposed_intent in intent_gate.ALWAYS_TRANSFER:
@@ -381,10 +484,12 @@ def run_text_turn(
         if decision.fallback_reason or decision.action in (Action.ASK, Action.ESCALATE):
             return clarify_uncertainty()
         if (proposed_intent is intent_gate.Intent.UNKNOWN
-                and decision.action in (Action.HOLD, Action.BOOK, Action.OFFER_SLOTS)
+                and decision.action in (Action.HOLD, Action.BOOK, Action.OFFER_SLOTS,
+                                        Action.RESCHEDULE, Action.CANCEL)
                 and state.outstanding_question is not None):
             proposed_intent = (
-                intent_gate.Intent.EXISTING_APPOINTMENT if state.existing_appointment
+                intent_gate.Intent.EXISTING_APPOINTMENT
+                if state.pending_action in (Action.RESCHEDULE, Action.CANCEL)
                 else intent_gate.Intent.NEW_APPOINTMENT
             )
         if proposed_intent not in intent_gate.HANDLED:
@@ -412,6 +517,9 @@ def run_text_turn(
         try:
             with _timed(result, "appointment_lookup"):
                 setup = booking.prepare_existing(state, text, decision.action)
+            _record(result, "appointment_lookup", reference=state.slots.get("reference"),
+                    matched=state.existing_appointment is not None,
+                    result=setup.action if setup else None)
         except (agenda.AgendaError, sqlite3.Error, OSError) as exc:
             result.error = type(exc).__name__
             return transfer(escalation.Reason.SYSTEM_ERROR)
@@ -430,6 +538,7 @@ def run_text_turn(
         if proposed.action in allowed:
             with _timed(result, "proposal_safety"):
                 rule = escalation.check_transcript(text, repaired=routed_text)
+            _record(result, "proposal_safety", rule=rule)
             if rule:
                 return transfer(escalation.Reason.MEDICAL_URGENCY if rule == "urgency"
                                 else escalation.Reason.MEDICAL_ADVICE)
@@ -442,8 +551,14 @@ def run_text_turn(
                     checked = validate_proposal(proposed, routed_text, state, exam_bot.get_index(),
                                                 now=now, last_day=last_day, exam_match=exam_result)
                     if checked is not None:
-                        return finish_booking(apply_action(checked, state, existing=existing))
+                        if result.trace is not None:
+                            _record(result, "agenda", validated=asdict(checked))
+                        outcome = apply_action(checked, state, existing=existing)
+                        if result.trace is not None:
+                            result.trace["agenda"]["applied"] = asdict(outcome)
+                        return finish_booking(outcome)
             except ProposalError as exc:
+                _record(result, "agenda_rejection", reason=exc.reason)
                 if exc.reason == "exam_requires_transfer":
                     return transfer(escalation.Reason.MEDICAL_ADVICE)
                 if exc.reason in ("expired_hold", "stale_offer"):
@@ -452,9 +567,11 @@ def run_text_turn(
                     result.action = Action.ASK
                     return finish("Quel créneau parmi ceux proposés souhaitez-vous ?")
             except DatePreferenceError:
+                _record(result, "agenda_rejection", reason="date_preference")
                 result.action = Action.ASK
                 return finish("Quel jour et quel moment vous conviendraient ?")
             except (agenda.SlotUnavailable, agenda.SlotNotFound):
+                _record(result, "agenda_rejection", reason="slot_unavailable")
                 return refresh_booking()
             except (agenda.AppointmentChanged, agenda.UnknownRefCode):
                 operation = state.pending_action

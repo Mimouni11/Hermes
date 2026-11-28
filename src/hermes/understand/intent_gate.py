@@ -335,6 +335,32 @@ def predict_probabilities(text: str) -> dict[Intent, float]:
 # The decision
 # --------------------------------------------------------------------------
 
+def booking_reply(text: str, state: DialogueState) -> IntentDecision | None:
+    """Recognize a reply to a pending booking question without running the classifier."""
+    booking_intent = (Intent.EXISTING_APPOINTMENT
+                      if state.pending_action in (BookingAction.RESCHEDULE, BookingAction.CANCEL)
+                      else Intent.NEW_APPOINTMENT)
+    action = Action.ROUTE
+    if state.resolve_confirmation(text) is not None:
+        reason = "confirmation_reply"
+    elif state.expects_side_reply(text):
+        reason = "laterality_reply"
+    elif (state.outstanding_question is OutstandingQuestion.REFERENCE
+          and appointment_reference(text, expecting_reference=True)):
+        booking_intent, reason = Intent.EXISTING_APPOINTMENT, "reference_reply"
+    elif state.outstanding_question is OutstandingQuestion.DATE_PREFERENCE and is_date_reply(text):
+        reason = "date_reply"
+    elif (state.outstanding_question is OutstandingQuestion.SLOT_CHOICE and state.live_offers
+          and (is_ordinal_reply(text) or offer_reply_period(text))):
+        if state.resolve_ordinal(text) is not None or state.resolve_offer_period(text) is not None:
+            reason = "slot_choice"
+        else:
+            action, reason = Action.CLARIFY, "slot_choice_out_of_range"
+    else:
+        return None
+    return IntentDecision(booking_intent, action, 0, 0, 0, None, True, reason, {}, {}, ())
+
+
 def classify(
     text: str,
     top_k: int | None = None,
@@ -410,31 +436,12 @@ def classify(
         )
 
     # 2. Only an answer matching the pending question bypasses retrieval.
-    ordinal = is_ordinal_reply(stripped)
     if state is not None:
-        booking_intent = (Intent.EXISTING_APPOINTMENT
-                          if state.pending_action in (BookingAction.RESCHEDULE, BookingAction.CANCEL)
-                          else Intent.NEW_APPOINTMENT)
-        if state.resolve_confirmation(stripped) is not None:
-            return decide(booking_intent, Action.ROUTE, "confirmation_reply", True)
-        if state.expects_side_reply(stripped):
-            return decide(booking_intent, Action.ROUTE, "laterality_reply", True)
-        if (state.outstanding_question is OutstandingQuestion.REFERENCE
-                and appointment_reference(stripped, expecting_reference=True)):
-            return decide(Intent.EXISTING_APPOINTMENT, Action.ROUTE, "reference_reply", True)
-        if state.outstanding_question is OutstandingQuestion.DATE_PREFERENCE and is_date_reply(stripped):
-            return decide(booking_intent, Action.ROUTE, "date_reply", True)
-        if state.outstanding_question is OutstandingQuestion.SLOT_CHOICE and state.live_offers:
-            if ordinal and state.resolve_ordinal(stripped) is not None:
-                return decide(booking_intent, Action.ROUTE, "slot_choice", True)
-            if ordinal:
-                return decide(booking_intent, Action.CLARIFY, "slot_choice_out_of_range", True)
-            if offer_reply_period(stripped):
-                if state.resolve_offer_period(stripped) is not None:
-                    return decide(booking_intent, Action.ROUTE, "slot_choice", True)
-                return decide(booking_intent, Action.CLARIFY, "slot_choice_out_of_range", True)
+        contextual = booking_reply(stripped, state)
+        if contextual is not None:
+            return contextual
 
-    if is_too_short(stripped) or ordinal:
+    if is_too_short(stripped) or is_ordinal_reply(stripped):
         return decide(Intent.OUT_OF_SCOPE, Action.REPHRASE,
                       "empty" if not stripped else "too_short", False)
 

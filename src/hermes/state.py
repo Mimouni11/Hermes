@@ -5,10 +5,12 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from hermes.book.agenda import Offer, strip_accents
+from hermes.book.agenda import REF_ALPHABET, REF_LENGTH, Appointment, Offer, strip_accents
+from hermes.book.dates import DatePreference
 from hermes.config import RETRY_TRANSFER_THRESHOLD, SOFT_FRUSTRATION_TRANSFER_THRESHOLD
 
 
@@ -22,6 +24,7 @@ class Action(str, Enum):
     RESCHEDULE = "reschedule"
     CANCEL = "cancel"
     OFFER_SLOTS = "offer_slots"
+    HOLD = "hold"
     ESCALATE = "escalate"
     REFUSE = "refuse"
     END = "end"
@@ -31,6 +34,8 @@ class OutstandingQuestion(str, Enum):
     SLOT_CHOICE = "slot_choice"
     CONFIRMATION = "confirmation"
     LATERALITY = "laterality"
+    DATE_PREFERENCE = "date_preference"
+    REFERENCE = "reference"
 
 
 @dataclass
@@ -41,6 +46,18 @@ class Turn:
     text: str
     intent: str | None = None
     action: str | None = None
+
+
+@dataclass(frozen=True)
+class PendingConfirmation:
+    """The operation and details Python read back to the caller."""
+
+    action: Action
+    exam_id: str
+    offer: Offer | None = None
+    held_until: datetime | None = None
+    reference: str | None = None
+    original_slot_id: str | None = None
 
 
 _ORDINALS = {
@@ -55,8 +72,12 @@ _OFFER_CHOICE = re.compile(
 )
 _AFFIRMATIVE = re.compile(r"(?:oui(?:[ ,]+(?:c'est (?:parfait|bon|ça)|voilà|merci))?|parfait)")
 _NEGATIVE = re.compile(r"non(?: merci)?")
+_KEEP_APPOINTMENT = re.compile(r"(?:non(?: attendez)?[ ,]+)?(?:finalement )?je (?:le|la) garde")
 _SIDE_REPLY = re.compile(r"(?:(?:le|la|c[oô]t[ée]|[àa]) )?(?:droit[e]?|gauche|bilat[ée]ral[e]?)")
 _CONFIRMABLE_ACTIONS = {Action.BOOK, Action.RESCHEDULE, Action.CANCEL}
+_REFERENCE = rf"([{REF_ALPHABET.lower()}]{{{REF_LENGTH}}})"
+_NAMED_REFERENCE = re.compile(rf"\b(?:reference|code)(?: est| c'est)?[ :]+{_REFERENCE}\b")
+_REFERENCE_REPLY = re.compile(rf"(?:c'est |c est )?{_REFERENCE}[.!]?")
 
 
 def _normalize_reply(text: str) -> str:
@@ -66,6 +87,16 @@ def _normalize_reply(text: str) -> str:
 def is_ordinal_reply(text: str) -> bool:
     """Whether the full utterance has the form of a numbered choice."""
     return _OFFER_CHOICE.fullmatch(strip_accents(_normalize_reply(text))) is not None
+
+
+def appointment_reference(text: str, *, expecting_reference: bool = False) -> str | None:
+    """Read a reference from the caller's words."""
+    normalized = strip_accents(_normalize_reply(text))
+    match = (_REFERENCE_REPLY.fullmatch(normalized) if expecting_reference else None)
+    references = {item.upper() for item in _NAMED_REFERENCE.findall(normalized)}
+    if match:
+        references.add(match[1].upper())
+    return next(iter(references)) if len(references) == 1 else None
 
 
 @dataclass
@@ -82,6 +113,11 @@ class DialogueState:
     outstanding_question: OutstandingQuestion | None = None
     live_offers: tuple[Offer, ...] = ()
     consecutive_soft_hits: int = 0
+    confirmation: PendingConfirmation | None = None
+    exam_request: str | None = None
+    booking_preference: DatePreference | None = None
+    closed: bool = False
+    existing_appointment: Appointment | None = None
 
     def record_retry(self, *, audio: bool = False) -> bool:
         """Count a failed turn and return whether the shared retry limit was reached.
@@ -143,6 +179,8 @@ class DialogueState:
         if self.pending_action is Action.CANCEL and re.fullmatch(r"oui[ ,]+annulez-le", normalized):
             return True
         if _NEGATIVE.fullmatch(normalized):
+            return False
+        if self.pending_action is Action.CANCEL and _KEEP_APPOINTMENT.fullmatch(normalized):
             return False
         return None
 

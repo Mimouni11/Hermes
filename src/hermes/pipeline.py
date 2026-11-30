@@ -30,7 +30,6 @@ from datetime import date, datetime
 from pathlib import Path
 from time import perf_counter
 from typing import Any
-from uuid import uuid4
 
 from qdrant_client.http.exceptions import ApiException, ResponseHandlingException, UnexpectedResponse
 
@@ -42,6 +41,7 @@ from hermes.book.proposals import ProposalError, ValidatedProposal, validate_pro
 from hermes.config import get_settings
 from hermes.guard import escalation
 from hermes.guard.escalation import Escalation
+from hermes.infra import logging_utils
 from hermes.listen import audio_quality, lexicon, stt
 from hermes.listen.audio_quality import AudioReport
 from hermes.listen.stt import Transcript
@@ -101,8 +101,18 @@ def score_frustration(
 
 
 def start_call(caller_id: str | None = None) -> DialogueState:
-    """Open a call with a new ID and a greeting in its dialogue history."""
-    return DialogueState(call_id=uuid4().hex, turns=[Turn("agent", greeting())])
+    """Open a call with a new ID and a greeting in its dialogue history.
+
+    `caller_id` was accepted and discarded until WP7 step 4. It is kept in
+    memory for the length of the call and never written: `log_call` records
+    `caller_ref()` of it, a salted hash.
+    """
+    return DialogueState(
+        call_id=logging_utils.new_call_id(),
+        turns=[Turn("agent", greeting())],
+        caller_id=caller_id,
+        started_at=datetime.now().isoformat(timespec="seconds"),
+    )
 
 
 def greeting() -> str:
@@ -207,19 +217,58 @@ def _finish_turn(
                 escalation=asdict(result.escalation) if result.escalation else None,
                 tts_backend=result.reply_audio.backend if result.reply_audio else None)
         result.trace["booking_after"] = _booking_snapshot(state)
+    _log_turn(result, state, text, reply)
+    flush_call_log(state)
     return result
+
+
+def _log_turn(result: TurnResult, state: DialogueState, text: str, reply: str) -> None:
+    """Write the anonymised record for this turn.
+
+    Here rather than at the return sites, for the same reason the safety gate
+    is in `finish`: every turn funnels through `_finish_turn`, so "every turn
+    is logged" is one call and cannot be forgotten by a new branch.
+
+    Scrubbed on the way in as well as inside `log_turn`. The duplication is
+    deliberate — this is the one rule in the project that must not be able to
+    fail quietly, and the scrubbers are idempotent.
+    """
+    if not get_settings().log_calls:
+        return
+    logging_utils.log_turn(logging_utils.TurnRecord(
+        call_id=state.call_id,
+        turn_index=result.turn_index,
+        timestamp=datetime.now().isoformat(timespec="seconds"),
+        transcript=logging_utils.scrub(text, known_names=_known_names(state)),
+        reply=logging_utils.scrub_reply(reply, known_names=_known_names(state)),
+        intent=result.intent.intent.value if result.intent else None,
+        intent_score=result.intent.probability if result.intent else None,
+        frustration_score=result.frustration.prob if result.frustration else None,
+        action=result.action.value if result.action else None,
+        escalated=result.escalation is not None,
+        escalation_reason=(
+            result.escalation.reason.value
+            if result.escalation and result.escalation.reason else None
+        ),
+        snr_db=result.audio_report.snr_db if result.audio_report else None,
+        stage_timings_ms=dict(result.timings_ms),
+        backend=result.reply_audio.backend if result.reply_audio else None,
+    ))
+
+
+def _known_names(state: DialogueState) -> tuple[str, ...]:
+    """The names this call holds, so they can be removed by exact match."""
+    return (state.patient_name,) if state.patient_name else ()
 
 
 def _retry_audio(result: TurnResult, state: DialogueState, reply: str, speak: bool) -> TurnResult:
     state.record_frustration(None)
     result.action = Action.ASK
     if state.record_retry(audio=True):
-        reply = intent_gate.DEFAULT_TRANSFER_REPLY
+        result.escalation = escalation.escalate_for(escalation.Reason.AUDIO_QUALITY)
+        reply = result.escalation.script
         result.action = Action.ESCALATE
         result.end_call = True
-        result.escalation = Escalation(
-            True, escalation.Reason.AUDIO_QUALITY, escalation.Priority.NORMAL, reply, None, True,
-        )
         try:
             end_call(state, outcome="transferred")
         except (sqlite3.Error, OSError, agenda.AgendaError) as exc:
@@ -285,6 +334,28 @@ def run_text_turn(
         return result
 
     def finish(reply: str = "") -> TurnResult:
+        # The post-LLM safety gate, on every turn that reached the model.
+        #
+        # Placed here rather than at the twelve escalation sites because every
+        # return path goes through `finish`, so "after the model, before the
+        # reply is spoken" is exactly this line and nowhere else. The guard on
+        # `result.escalation` is what stops `transfer()` — which calls
+        # `finish` itself — from recursing.
+        #
+        # This does not replace the pre-write check in the booking branch.
+        # That one runs before `apply_action` and its job is to stop an
+        # appointment being written; this one runs before a reply is spoken.
+        # Different jobs, and the booking case needs both.
+        if result.escalation is None and result.decision is not None:
+            with _timed(result, "post_llm_safety"):
+                verdict = escalation.check(
+                    routed_text, state, result.decision, result.intent, result.frustration,
+                )
+            _record(result, "post_llm_safety",
+                    rule=verdict.reason.value if verdict.reason else None,
+                    mentions=list(result.decision.safety_mentions))
+            if verdict.escalate and verdict.reason is not None:
+                return transfer(verdict.reason)
         result.exam_id = result.exam_id or state.slots.get("exam_id")
         if result.intent and result.trace is not None:
             _record(result, "final_routing", **asdict(result.intent))
@@ -292,8 +363,17 @@ def run_text_turn(
             reply = "Je suis désolé pour l'attente. " + reply
         return _finish_turn(result, state, text, reply, speak)
 
-    def transfer(reason: escalation.Reason, reply: str = intent_gate.DEFAULT_TRANSFER_REPLY,
-                 priority: escalation.Priority = escalation.Priority.NORMAL) -> TurnResult:
+    def transfer(reason: escalation.Reason, reply: str | None = None) -> TurnResult:
+        """Hand the call to a person.
+
+        The words, the priority and the queue all come from the reason, so no
+        caller of this builds a handover sentence. `reply` is for the one case
+        that legitimately overrides: the exam bot's own question, which is
+        more specific than any script keyed by reason could be.
+        """
+        decided = escalation.escalate_for(reason)
+        if reply:
+            decided = replace(decided, script=reply)
         try:
             end_call(state, outcome="transferred")
         except (agenda.AgendaError, sqlite3.Error, OSError) as exc:
@@ -301,8 +381,8 @@ def run_text_turn(
         state.escalated = True
         result.end_call = True
         result.action = Action.ESCALATE
-        result.escalation = Escalation(True, reason, priority, reply, None, True)
-        return finish(reply)
+        result.escalation = decided
+        return finish(decided.script)
 
     def finish_booking(reply: booking.BookingReply) -> TurnResult:
         result.action = reply.action
@@ -373,11 +453,8 @@ def run_text_turn(
         if rule:
             state.record_frustration(None)
             if rule == "urgency":
-                return transfer(escalation.Reason.MEDICAL_URGENCY,
-                                "Je vous passe immédiatement un collègue.",
-                                escalation.Priority.IMMEDIATE)
-            return transfer(escalation.Reason.MEDICAL_ADVICE,
-                            intent_gate.TRANSFER_REPLIES[intent_gate.Intent.MEDICAL_QUESTION])
+                return transfer(escalation.Reason.MEDICAL_URGENCY)
+            return transfer(escalation.Reason.MEDICAL_ADVICE)
 
         caller_exit = bool(_CALL_EXIT.search(routed_text.strip()))
         usable = routed_text.casefold().strip(" .?!") not in ("", "hmm", "euh", "allô", "allo")
@@ -415,7 +492,7 @@ def run_text_turn(
             state.record_frustration(None)
             reason = (escalation.Reason.MEDICAL_ADVICE if intent.intent is intent_gate.Intent.MEDICAL_QUESTION
                       else escalation.Reason.CALLER_REQUEST)
-            return transfer(reason, intent_gate.reply_for(intent))
+            return transfer(reason)
         with _timed(result, "frustration"):
             # A recognised answer to the agent's own question is not scored.
             #
@@ -542,8 +619,7 @@ def run_text_turn(
                 result.exam_id = exam_result.exam_id
             if exam_result.needs_human:
                 result.exam_id = exam_result.exam_id
-                return transfer(escalation.Reason.MEDICAL_ADVICE,
-                                exam_result.question or intent_gate.DEFAULT_TRANSFER_REPLY)
+                return transfer(escalation.Reason.MEDICAL_ADVICE, exam_result.question or None)
     except ResponseHandlingException:
         result.error = "qdrant_unavailable"
         return transfer(escalation.Reason.SYSTEM_ERROR)
@@ -588,7 +664,7 @@ def run_text_turn(
             reason = (escalation.Reason.MEDICAL_ADVICE
                       if proposed_intent is intent_gate.Intent.MEDICAL_QUESTION
                       else escalation.Reason.CALLER_REQUEST)
-            return transfer(reason, intent_gate.TRANSFER_REPLIES[proposed_intent])
+            return transfer(reason)
         if decision.fallback_reason or decision.action is Action.ESCALATE:
             return clarify_uncertainty()
         # `ask` is an answer from the model, not a failure to answer.
@@ -697,10 +773,7 @@ def run_text_turn(
         elif review_intent:
             return clarify_uncertainty()
         else:
-            return transfer(
-                escalation.Reason.OUT_OF_SCOPE,
-                "Je n'ai pas la réponse à cette question. " + intent_gate.DEFAULT_TRANSFER_REPLY,
-            )
+            return transfer(escalation.Reason.OUT_OF_SCOPE)
     existing = intent.intent is intent_gate.Intent.EXISTING_APPOINTMENT
     if existing:
         try:
@@ -944,6 +1017,7 @@ def run_call(
                 break
     finally:
         end_call(state, outcome="finished")
+        flush_call_log(state)
     return results
 
 
@@ -955,13 +1029,66 @@ def apply_action(
 
 
 def end_call(state: DialogueState, outcome: str) -> None:
-    """Close the call and release its outstanding hold, if any."""
+    """Close the call, release its outstanding hold, and write its summary."""
     booking.release_confirmation(state)
     state.set_offers(())
     state.outstanding_question = None
     state.existing_appointment = None
     state.pending_action = None
     state.closed = True
+    # Recorded, not written. `_finish_turn` flushes it once the last turn has
+    # been appended; see `DialogueState.outcome`.
+    state.outcome = state.outcome or outcome
+
+
+def flush_call_log(state: DialogueState) -> None:
+    """Write the one-per-call summary, if a turn has not already written it.
+
+    `_finish_turn` is the normal flusher, because a closing turn is almost
+    always spoken after `end_call` releases the call's hold. This is for the
+    paths that close a call without speaking again — `run_call`'s `finally`,
+    and a UI that hangs up.
+    """
+    if state.summary_logged or not state.closed:
+        return
+    state.summary_logged = True
+    _log_call(state, state.outcome or "finished")
+
+
+def _log_call(state: DialogueState, outcome: str) -> None:
+    """Write the call summary, with the caller as a salted hash or not at all."""
+    if not get_settings().log_calls:
+        return
+    logging_utils.log_call(logging_utils.CallRecord(
+        call_id=state.call_id,
+        caller_ref=_caller_ref(state),
+        started_at=state.started_at,
+        ended_at=datetime.now().isoformat(timespec="seconds"),
+        turns=sum(turn.role == "caller" for turn in state.turns),
+        outcome=outcome,
+        escalated=state.escalated,
+        escalation_reason=None,
+        appointment_id=state.slots.get("reference"),
+    ))
+
+
+def _caller_ref(state: DialogueState) -> str:
+    """The salted hash of whoever called, or an empty column.
+
+    An empty column is the documented degradation when `LOG_SALT` is unset —
+    see `config.Settings.log_salt`. The alternative, hashing with a default
+    salt, produces a log that *looks* anonymised over an eight-digit number
+    space, and only one of those two outcomes misleads the person reading it.
+    """
+    if not state.caller_id:
+        return ""
+    try:
+        return logging_utils.caller_ref(state.caller_id)
+    except ValueError:
+        logging_utils.get_logger().warning(
+            "LOG_SALT is not set, so the call log's caller column is empty",
+        )
+        return ""
 
 
 def warm_up() -> dict[str, Any]:

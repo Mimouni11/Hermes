@@ -647,6 +647,8 @@ def _call_messages(state: DialogueState) -> list[dict[str, str]]:
 def _release_session(state: DialogueState | None) -> None:
     if state is not None and not state.closed:
         pipeline.end_call(state, outcome="session_closed")
+        # Nothing is spoken after this, so no turn will flush the summary.
+        pipeline.flush_call_log(state)
 
 
 def start_demo_call(state: DialogueState | None) -> tuple:

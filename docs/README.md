@@ -40,17 +40,18 @@ The plan splits the work into seven packages.
 | WP3 | Intent gate (6 intents) + FAQ RAG | **done** — routing, medical safety, retrieval and the spoken answer |
 | WP4 | Bot level 1: gazetteer + RapidFuzz exam identification | **done** — 0 wrong exams on every hand-written test set |
 | WP5 | Frustration detector on sentence embeddings | **done** — torch MLP ×5, F1 0.93 / AUC 0.99, soft and hard levels |
-| WP6 | Agent level 2: one LLM call per turn, JSON out | not started |
-| WP7 | Escalation, fixed safety script, anonymised logs | not started |
+| WP6 | Agent level 2: one LLM call per turn, JSON out | **done** — books, moves and cancels end to end, under the caller's name |
+| WP7 | Escalation, fixed safety script, anonymised logs | **done** — one handover script per reason, scrubbed JSONL call log |
 
-The appointment book is built and tested ahead of WP6, which needs it.
+The appointment book was built and tested ahead of WP6, which needed it.
 
 ## Layout
 
 ```
 src/hermes/        the package: one module per pipeline stage
 scripts/           agenda, audio, exams, faq, frustration, intent and lexicon workflows
-tests/             pytest; 139 passing, the rest skipped until implemented
+tests/             pytest; 672 passing (654 without Qdrant), the rest skipped
+data/processed/    the agenda database and the anonymised call log (not in git)
 data/raw/          the corpora (not in git)
 data/audio/        the test clips and their manifest (not in git)
 models/            Piper voice, trained weights (not in git)

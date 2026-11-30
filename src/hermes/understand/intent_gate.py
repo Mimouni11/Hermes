@@ -26,6 +26,7 @@ from typing import Any
 
 from hermes.book.dates import is_date_reply
 from hermes.config import get_settings
+from hermes.guard import handover
 from hermes.state import Action as BookingAction
 from hermes.state import (
     DialogueState, OutstandingQuestion, appointment_reference, is_ordinal_reply, offer_reply_period,
@@ -661,15 +662,23 @@ def clarify_question(decision: "IntentDecision") -> str:
         f"{candidates[0]}, ou plutôt {candidates[1]} ?"
     )
 
-TRANSFER_REPLIES: dict[Intent, str] = {
-    Intent.MEDICAL_QUESTION: (
-        "Je ne peux pas répondre aux questions médicales. Je vous passe "
-        "quelqu'un qui pourra vous renseigner."
-    ),
-    Intent.HUMAN_REQUEST: "Bien sûr, je vous passe un collègue.",
+#: Which escalation reason an intent-gate transfer corresponds to. The gate
+#: decides in terms of intents and the guard speaks in terms of reasons, so
+#: the mapping has to live somewhere; here is where the intents are.
+TRANSFER_REASONS: dict[Intent, handover.Reason] = {
+    Intent.MEDICAL_QUESTION: handover.Reason.MEDICAL_ADVICE,
+    Intent.HUMAN_REQUEST: handover.Reason.CALLER_REQUEST,
 }
 
-DEFAULT_TRANSFER_REPLY = "Je vous passe un collègue."
+#: Derived, never written here. The handover wording has exactly one home
+#: (:mod:`hermes.guard.handover`); this is the by-intent view of it that
+#: callers and tests already look lines up through.
+TRANSFER_REPLIES: dict[Intent, str] = {
+    intent: handover.safety_script(reason)
+    for intent, reason in TRANSFER_REASONS.items()
+}
+
+DEFAULT_TRANSFER_REPLY = handover.DEFAULT_SAFETY_SCRIPT
 
 #: Spoken when the agent declines. It ends with an offer rather than a door:
 #: a caller who asked about physiotherapy may well also need a scan, and

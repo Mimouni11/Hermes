@@ -12,9 +12,21 @@ request, and the two share every noun.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
+from hermes.agent import AgentDecision
 from hermes.guard import escalation
+from hermes.state import Action, DialogueState
+
+
+def _decision() -> AgentDecision:
+    """A model decision with nothing flagged, for the post-LLM gate tests."""
+    return AgentDecision(
+        reply="...", action=Action.ASK, intent="new_appointment", slots={},
+        needs=(), escalate=False, end_call=False, confidence=0.0, raw={},
+    )
 
 
 # --------------------------------------------------------------------------
@@ -255,3 +267,97 @@ def test_keyword_accessors_return_every_pattern() -> None:
     assert set(escalation.STRONG_ADVICE_PATTERNS) <= patterns
     assert set(escalation.WEAK_ADVICE_PATTERNS) <= patterns
     assert escalation.urgency_keywords() == frozenset(escalation.URGENCY_PATTERNS)
+
+
+# --------------------------------------------------------------------------
+# The post-LLM gate (WP7 step 2)
+# --------------------------------------------------------------------------
+#
+# `safety_mentions` is the only safety input that does not exist before the
+# model runs. It was parsed into `AgentDecision.safety_mentions` and dropped.
+#
+# The old post-LLM check could not catch anything: `pipeline.py` re-ran
+# `check_transcript` on the same two strings the pre-LLM check had already
+# read, minus the lexicon safety flags, inside the branch that applies a
+# booking action. Strictly weaker than the check before it.
+
+@pytest.mark.parametrize("transcript", [
+    # Whisper mangling the exact words the net depends on. METAL_IN_BODY's own
+    # comment says a list of implant nouns cannot be the basis of a safety net
+    # "when the transcriber mangles exactly these words" — these are those.
+    "j'ai un pass maker",
+    "j'ai un pass-maker, je peux faire l'IRM ?",
+    # Darija, in Arabic script and transliterated. The rules are French.
+    "عندي بيسمايكر",
+    "andi stimulateur fi qalbi",
+])
+def test_the_transcript_rules_miss_these(transcript: str) -> None:
+    """The premise of the model-reported path: without it, these are missed."""
+    assert escalation.medical_rule_hit(transcript) is None
+
+
+@pytest.mark.parametrize(("mention", "expected"), [
+    ("pacemaker", "advice"),
+    ("implant", "advice"),
+    ("prothèse", "advice"),
+    ("stimulateur cardiaque", "advice"),
+    ("douleur à la poitrine", "urgency"),
+])
+def test_a_model_reported_term_reaches_the_rules(mention: str, expected: str) -> None:
+    """The model normalises what it understood; the rules still decide."""
+    assert escalation.mentions_rule_hit([mention]) == expected
+
+
+@pytest.mark.parametrize("mention", [
+    "résultats", "compte-rendu", "ordonnance", "genou", "IRM",
+    "jeun", "accompagnant", "",
+])
+def test_an_ordinary_term_reported_as_a_mention_does_not_transfer(mention: str) -> None:
+    """`WEAK_ADVICE_PATTERNS` is excluded, and this is why.
+
+    "résultat" and "compte-rendu" are medical only in context, and a bare term
+    carries none. Including them would transfer every caller collecting a
+    report because the model listed the word it had just read.
+    """
+    assert escalation.mentions_rule_hit([mention]) is None
+
+
+def test_no_mentions_is_not_an_escalation() -> None:
+    assert escalation.mentions_rule_hit(None) is None
+    assert escalation.mentions_rule_hit([]) is None
+
+
+def test_check_escalates_on_a_term_only_the_model_saw() -> None:
+    """The whole point, in one test: the transcript is clean, the term is not."""
+    state = DialogueState("call")
+    decision = replace(_decision(), safety_mentions=("pacemaker",))
+
+    assert escalation.medical_rule_hit("j'ai un pass maker") is None
+    verdict = escalation.check("j'ai un pass maker", state, decision)
+
+    assert verdict.escalate
+    assert verdict.reason is escalation.Reason.MEDICAL_ADVICE
+    assert verdict.transfer_to == "secretariat_medical"
+    assert "190" not in verdict.script
+
+
+def test_check_reads_urgency_from_a_mention_as_immediate() -> None:
+    decision = replace(_decision(), safety_mentions=("douleur à la poitrine",))
+    verdict = escalation.check("je me sens pas bien", DialogueState("call"), decision)
+
+    assert verdict.reason is escalation.Reason.MEDICAL_URGENCY
+    assert verdict.priority is escalation.Priority.IMMEDIATE
+    assert escalation.EMERGENCY_NUMBER in verdict.script
+
+
+def test_check_is_quiet_on_an_ordinary_turn() -> None:
+    verdict = escalation.check("je voudrais une IRM du genou", DialogueState("call"), _decision())
+
+    assert not verdict.escalate
+    assert verdict.reason is None and verdict.script == ""
+
+
+def test_check_without_a_decision_falls_back_to_the_transcript_rules() -> None:
+    """Called before the model, or on a turn that never reached it."""
+    assert escalation.check("j'ai un pacemaker", DialogueState("call")).escalate
+    assert not escalation.check("je voudrais une IRM", DialogueState("call")).escalate

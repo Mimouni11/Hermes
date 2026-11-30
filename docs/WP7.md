@@ -1,6 +1,14 @@
 # WP7 — Escalation, the fixed safety script, and anonymised logs
 
-**Status:** planned, not started. Last of the seven packages.
+**Status:** done, 30 November 2026. Last of the seven packages.
+
+All five steps shipped. The suite went 546 → 654 passing with no failures, and
+the eight anonymisation tests that had been skipped since WP1 are now 28
+passing. Three of this page's own decisions were corrected while implementing
+them, and each correction is recorded inline where the decision is, rather than
+tidied away: Decision 2 on reading the emergency number from the corpus,
+Decision 3 on what a post-LLM check should examine, and Decision 6 on reusing
+`book/dates.py`.
 
 > **Handed over from WP3 — the safety script.** `docs/WP3.md:18` routes every
 > medical question to a human and names "the fixed safety script (WP7)" as the
@@ -469,15 +477,50 @@ Names use the two mechanisms from Decision 4 — known values, plus
 announcement frames ("je m'appelle X", "au nom de X", "Monsieur X") for a name
 given without being asked. No gazetteer, no NER.
 
-**Step 4 — the writers.** `new_call_id()`, `log_event()`, `log_turn()`,
-`log_call()`, `read_turns()`, `read_calls()`, and the wiring in `pipeline.py` —
-one record per turn, one summary at `end_call`. Unskips
-`test_every_turn_is_logged` and `test_stage_timings_are_recorded`. The stage
-timings already exist on `TurnResult`; this is plumbing, not new measurement.
+**Step 4 — the writers. Done, 30 November.** All twelve functions, plus the
+wiring in `pipeline.py`: one record per turn from `_finish_turn`, one summary
+per call. `tests/infra/test_logging_utils.py` is 28 passing and 0 skipped — it
+began the package with 8 skipped. Suite 645 → 654.
 
-**Step 5 — `get_logger()` / `setup_logging()`, and the docs.** The least
-interesting and the last. Then fix `docs/README.md`: WP6 is not "not started",
-and the test count is not 139.
+Three things worth keeping:
+
+- **`log_turn` scrubs again on the way out**, although the pipeline already
+  scrubbed on the way in. The scrubbers are idempotent, the cost is two regex
+  passes on two short strings, and what it buys is that no future call site
+  can forget. For the one rule in this project that must not fail quietly,
+  that is the right trade.
+- **A write never raises.** A full disk or a read-only mount is an operational
+  problem; none of them is a reason to stop talking to a caller mid-booking,
+  so the failure goes to the logger and the turn continues.
+- **`caller_id` finally has somewhere to go.** `start_call` accepted it and
+  discarded it, which is what left `patient_alias` as a per-call uuid4 in WP6.
+  It now lives on the state for the length of the call and is written only as
+  `caller_ref()`. Without `LOG_SALT` the column is empty and the logger warns
+  — Decision 5's documented degradation, not a fake hash.
+
+**A bug introduced and fixed inside the step.** The first wiring had
+`end_call` write the summary. On a transfer, `end_call` runs *before* the
+closing turn is appended — a transfer releases its hold, then speaks — so the
+summary recorded `turns=0` for a call that had one, and landed in the file
+above the turn it summarised. `end_call` now records the outcome and
+`_finish_turn` flushes it once the last turn exists. The two paths that close a
+call without speaking again, `run_call`'s `finally` and the Gradio session
+release, call `flush_call_log` explicitly.
+
+**`LOG_CALLS`** turns the whole thing off, and an autouse fixture in
+`tests/conftest.py` uses it so the suite keeps that file's own promise to
+"leave no artefacts". Verified: a full run writes no
+`data/processed/calls.jsonl`.
+
+**Step 5 — `get_logger()` / `setup_logging()`, and the docs. Done,
+30 November.** `setup_logging` attaches to the `hermes` logger rather than the
+root one, so importing the package does not reconfigure logging for whatever
+else is in the process, and it is idempotent so repeated `get_logger` calls do
+not stack handlers.
+
+`docs/README.md` now says WP6 and WP7 are done and the test count is 654
+rather than 139, and lists `data/processed/` with the call log beside the
+agenda database.
 
 Steps 1 and 2 are the ones a marker can see working. Step 3 is the one Rule 3
 requires. Step 4 is what the evaluation chapter needs. If time runs out, it runs
@@ -485,18 +528,22 @@ out at Step 5.
 
 ## Acceptance criteria
 
-- All 11 `Reason` values return a distinct script, and no handover sentence is
-  constructed anywhere outside `guard/escalation.py`.
-- `Escalation.transfer_to` is non-`None` on every escalation.
-- The medical rules run after the LLM on every turn, not only on booking turns,
-  and on the model's reply as well as the caller's utterance.
-- The eight anonymisation tests pass, unskipped.
-- A logged call contains no name, phone number, date of birth, email, address or
-  social security number — asserted against the file, not the function.
-- `caller_ref` raises without a configured salt.
-- An appointment date survives scrubbing; a date of birth does not.
-- Every log line parses as standalone JSON.
-- `docs/README.md` reflects reality.
+All met except one, which was retired rather than met.
+
+- [x] All 11 `Reason` values return a distinct script, and no handover sentence
+  is constructed anywhere outside `guard/`.
+- [x] `Escalation.transfer_to` is non-`None` on every escalation.
+- [x] The medical rules run after the LLM on every turn, not only on booking
+  turns. ~~and on the model's reply~~ — retired: no reply a caller hears is
+  the model's, so the post-LLM input is `safety_mentions` instead. See
+  Decision 3.
+- [x] The eight anonymisation tests pass, unskipped — 28 now.
+- [x] A logged call contains no name, phone number, date of birth, email,
+  address or social security number, asserted against the file.
+- [x] `caller_ref` raises without a configured salt.
+- [x] An appointment date survives scrubbing; a date of birth does not.
+- [x] Every log line parses as standalone JSON.
+- [x] `docs/README.md` reflects reality.
 
 ## Open questions
 
@@ -510,10 +557,12 @@ out at Step 5.
    For a school project the answer can be "the repository is the retention
    policy, and it is gitignored", but that should be a sentence somewhere
    rather than an omission.
-4. **Whether `read_turns`/`read_calls` are needed at all.** They exist for "the
-   evaluation notebooks". There are no notebooks. If the report is written from
-   `reports/*.md`, these two are dead weight and should be deleted rather than
-   implemented.
+4. ~~**Whether `read_turns`/`read_calls` are needed at all.**~~ Resolved in
+   step 4: they earn their place as test infrastructure rather than as
+   notebook helpers. A round trip through `log_turn` and back is the only way
+   to assert on what *reached the file* instead of on what the scrubber
+   returned, which is the distinction
+   `test_logged_turn_contains_no_raw_transcript` is built on.
 
 ## Risks
 

@@ -224,6 +224,52 @@ def test_qualified_yes_does_not_confirm_an_operation() -> None:
     assert state.resolve_confirmation("oui, annulez-le") is None
 
 
+@pytest.mark.parametrize("text", [
+    "oui je confirme",
+    "oui c'est bon, je confirme",
+    "c'est bon, allez-y",
+    "je confirme",
+    "oui d'accord",
+    "ça me va",
+    "ca me va",
+    "oui, vous pouvez confirmer",
+])
+def test_a_repeated_verb_still_confirms(text: str) -> None:
+    """"Vous confirmez ?" is a question with a verb, and the answer repeats it.
+
+    The bare-yes list read every one of these as no answer at all, so the
+    agent asked "oui ou non ?" again — on the last turn of a booking the
+    caller had already completed.
+    """
+    state = DialogueState("call", pending_action=BookingAction.BOOK,
+                          outstanding_question=OutstandingQuestion.CONFIRMATION)
+
+    assert state.resolve_confirmation(text) is True
+
+
+@pytest.mark.parametrize("text", [
+    "oui, si c'est plutôt vendredi",
+    "oui si possible",
+    "oui mais je dois vérifier",
+    "euh oui peut-être",
+    "oui enfin je ne sais pas",
+])
+def test_a_hedged_yes_never_authorizes_an_operation(text: str) -> None:
+    """The widened reader must not widen into consent it was not given.
+
+    Booking, rescheduling and cancelling are the irreversible steps, and this
+    is the caller's one chance to stop them. Anything short of a plain
+    agreement goes back as "oui ou non ?" — which is also why the model's
+    `confirmation` slot is not wired in as a fallback the way its
+    `laterality` slot is: a wrong side is re-resolved on the next turn, a
+    wrong booking is an appointment nobody agreed to.
+    """
+    state = DialogueState("call", pending_action=BookingAction.BOOK,
+                          outstanding_question=OutstandingQuestion.CONFIRMATION)
+
+    assert state.resolve_confirmation(text) is not True
+
+
 # --------------------------------------------------------------------------
 # Scoring the neighbours
 # --------------------------------------------------------------------------

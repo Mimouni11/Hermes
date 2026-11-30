@@ -79,6 +79,49 @@ def test_advice_requests_are_detected(text: str) -> None:
     assert escalation.medical_rule_hit(text) is not None
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "oui c'est bon, je confirme",
+        "c'est bon",
+        "d'accord c'est bon",
+        "c'est bon pour moi",
+        "c'est bon, merci",
+        "c'est bon pour le scanner de jeudi",
+        "c'est bon pour la radio de lundi",
+    ],
+)
+def test_agreeing_is_not_asking_for_a_medical_opinion(text: str) -> None:
+    """"c'est bon" is how French agrees, and it used to end the call.
+
+    `c'?est\\s+(?:mauvais|bon|inquiétant|anormal)` was written for "le scanner
+    a vu une tache, c'est mauvais ?". Bundling `bon` into that alternation
+    meant every booking died at its last turn: "oui c'est bon, je confirme"
+    fired tier B, released the hold and transferred — after four turns of
+    successful work. `bon` now needs something with a result beside it.
+    """
+    assert escalation.medical_rule_hit(text) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "le compte rendu, c'est bon ?",
+        "mes résultats, c'est bon ou pas ?",
+        "l'image c'est bon docteur ?",
+        "c'est bon mon scanner ?",
+    ],
+)
+def test_asking_whether_a_finding_is_good_still_escalates(text: str) -> None:
+    """The sense the pattern was written for has to survive the narrowing.
+
+    Note the possessive in the last one. "c'est bon mon scanner ?" asks about
+    a finding; "c'est bon pour le scanner de jeudi" accepts an appointment,
+    and the determiner is the only thing separating them.
+    """
+    assert escalation.medical_rule_hit(text) == "advice"
+
+
 def test_the_three_classifier_leaks_are_caught() -> None:
     """The specific sentences the classifier routes to `info`.
 

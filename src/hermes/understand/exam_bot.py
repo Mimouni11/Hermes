@@ -183,11 +183,28 @@ def modalities_in(text: str) -> set[str]:
 #: because the word is stripped from the query as a slot, the trace did not
 #: even show where the side had come from.
 #:
-#: Only the determiner form is excluded. "le droit"/"les droits" is the noun;
-#: "le genou droit", "le côté droit" and "celle de droite" all put another
-#: word between the determiner and the side, so they are untouched. The last
-#: of those is a real `exam_test_t3.csv` row.
-_PERMISSION = re.compile(r"\b(?:le|les)\s+droits?\b")
+#: Only the determiner form is excluded. "le genou droit", "le côté droit"
+#: and "celle de droite" all put another word between the determiner and the
+#: side, so they are untouched. The last of those is a real
+#: `exam_test_t3.csv` row.
+#:
+#: **The complement is required**, and leaving it out was a real bug. The
+#: first version matched a bare `\b(?:le|les)\s+droits?\b`, which made
+#: "le droit je crois" — the most natural French answer to "droit ou
+#: gauche ?" — return no side at all, while "le gauche" worked fine. Same
+#: grammatical shape, opposite outcome, and the asymmetry was the giveaway.
+#:
+#: Measured consequence: the agent asked which knee, the caller answered
+#: "euh... le droit je crois" twice, nothing was captured either time, and
+#: the repeat counter transferred the call. The booking was unwinnable from
+#: the moment the question was asked.
+#:
+#: "le droit" is only the noun when something follows it — "le droit **de**
+#: passer", "le droit **à** un rendez-vous", "les droits **du** patient".
+#: Standing alone, or trailing a hedge, it is the side.
+_PERMISSION = re.compile(
+    r"\b(?:le|les)\s+droits?\s+(?:de|d|a|au|aux|du|des)\b"
+)
 
 
 def _without_permission(folded: str) -> str:
@@ -814,13 +831,16 @@ CONTRAST_QUESTION = (
     "Votre ordonnance mentionne-t-elle une injection de produit de contraste ?"
 )
 
+#: Asked when the caller has asked for an appointment but has not named an
+#: exam yet. Kept apart from OPEN_QUESTION, which apologises for having
+#: misheard: on an opening turn there is nothing to mishear, and apologising
+#: for it tells the caller the agent is broken.
+EXAM_QUESTION = "Quel examen votre médecin vous a-t-il prescrit ?"
+
 #: Asked when nothing scored well enough to name candidates. Naming candidates
 #: the bot does not believe in is worse than admitting it did not catch the
 #: exam: it invites a "yes" to the wrong thing.
-OPEN_QUESTION = (
-    "Je n'ai pas bien saisi l'examen. "
-    "Quel examen votre médecin vous a-t-il prescrit ?"
-)
+OPEN_QUESTION = "Je n'ai pas bien saisi l'examen. " + EXAM_QUESTION
 
 
 def choice_question(options: list[str]) -> str:

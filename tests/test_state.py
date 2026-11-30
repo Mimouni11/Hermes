@@ -29,6 +29,16 @@ def offers() -> tuple[Offer, ...]:
     ("l’option 3", 2),
     ("D’accord, je vais prendre celui juste après le premier, alors.", 1),
     ("celui juste avant le dernier", 1),
+    # A discourse filler between the opener and the choice. Rejecting these
+    # cost two things at once: the choice was re-read as a fresh search, back
+    # to the default day rather than the one the caller had asked for, and
+    # the turn stopped counting as an answer to the pending question, so the
+    # frustration model scored it and the agent apologised for the wait.
+    ("bon, alors le deuxième créneau", 1),
+    ("alors le deuxième", 1),
+    ("du coup le troisième", 2),
+    ("donc le 2ème", 1),
+    ("dans ce cas le premier", 0),
 ])
 def test_ordinal_uses_presented_order(offers: tuple[Offer, ...], text: str, index: int) -> None:
     state = DialogueState("call")
@@ -108,3 +118,45 @@ def test_calm_or_unscored_turn_breaks_soft_streak(level: str | None) -> None:
     assert state.record_frustration(level) is False
     assert state.consecutive_soft_hits == 0
     assert state.record_frustration("soft") is False
+
+
+# --------------------------------------------------------------------------
+# The pending side question (WP6)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "le droit",
+    "a gauche",
+    "euh... le droit je crois",
+    "je pense le gauche",
+    "attendez non, c'est marque gauche sur l'ordonnance, pardon",
+])
+def test_a_hedged_side_still_answers_the_side_question(text: str) -> None:
+    """A side inside a sentence answers "droit ou gauche ?" just as a bare one does.
+
+    The bare-side `fullmatch` rejected every hedge, so the agent asked the
+    same question again, scored the repetition as frustration, and
+    transferred callers who had answered correctly the first time.
+    """
+    state = DialogueState(call_id="t")
+    state.outstanding_question = OutstandingQuestion.LATERALITY
+
+    assert state.expects_side_reply(text) is True
+
+
+@pytest.mark.parametrize("text", ["euh je ne sais pas", "c'est pour mon genou", "banane"])
+def test_a_turn_without_a_side_does_not_answer_the_side_question(text: str) -> None:
+    state = DialogueState(call_id="t")
+    state.outstanding_question = OutstandingQuestion.LATERALITY
+
+    assert state.expects_side_reply(text) is False
+
+
+@pytest.mark.parametrize("text", ["le droit", "euh... le droit je crois"])
+def test_no_side_is_read_when_no_side_was_asked(text: str) -> None:
+    """The loose reader is only safe behind the pending question.
+
+    Outside it, "le droit" can be a permission, a right-hand side, or part of
+    a longer request the exam matcher owns.
+    """
+    assert DialogueState(call_id="t").expects_side_reply(text) is False

@@ -284,3 +284,46 @@ def test_the_pipeline_hook_records_without_acting() -> None:
     assert isinstance(result, frustration.FrustrationScore)
     assert result.source == "unsupported_lang"
 
+
+
+# --------------------------------------------------------------------------
+# Contextual replies (WP6): answering the agent's question is not frustration
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "non",
+    "non le droit",
+    "euh... le droit je crois",
+    "bon, alors le deuxieme creneau",
+])
+def test_an_answer_to_the_agents_question_is_not_scored(text: str) -> None:
+    """The model has never seen a short contextual reply, so it must not judge one.
+
+    Measured: it scores 'non' at 0.970 and 'euh... le droit je crois' at
+    0.629, both above the 0.62 soft threshold, because its frustrated rows
+    include "Non non non, pas ca du tout !". Two soft hits transfer the call,
+    so a caller correcting themselves twice was handed to a human for having
+    answered the question.
+    """
+    result = frustration.detect(text, contextual_reply=True)
+
+    assert result.level == "none"
+    assert result.source == "contextual_reply"
+
+
+def test_a_complaint_is_scored_even_when_it_answers_the_question() -> None:
+    """The exception the lexicon was written for survives the suppression.
+
+    "Bon, je repete, le genou DROIT !!" both answers the side question and
+    complains. The model scores it 0.116, which is why the lexicon arm
+    exists; suppressing it for being an answer would give that case back to
+    the rule it was written to cover.
+    """
+    _needs_model()
+    text = "Bon, je repete, le genou DROIT !!"
+
+    assert frustration.lexicon_hits(text)
+    suppressed = frustration.detect(text, contextual_reply=True)
+
+    assert suppressed.source != "contextual_reply"
+    assert suppressed == frustration.detect(text)

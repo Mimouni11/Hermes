@@ -12,6 +12,27 @@ from typing import Any, Iterator
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _no_call_log() -> Iterator[None]:
+    """Keep the suite out of `data/processed/calls.jsonl`.
+
+    This module's own promise is that the suite "leaves no artefacts", and
+    once WP7 wired logging into `_finish_turn` every pipeline test would have
+    appended to the real log. The tests that are *about* logging pass an
+    explicit path instead.
+    """
+    from dataclasses import replace
+
+    from hermes import config
+
+    original = config.get_settings()
+    config.set_settings(replace(original, log_calls=False))
+    try:
+        yield
+    finally:
+        config.set_settings(original)
+
+
 @pytest.fixture
 def tmp_paths(tmp_path: Path) -> Iterator[Any]:
     """Yield a :class:`hermes.config.Paths` rooted in a temporary directory."""

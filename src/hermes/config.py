@@ -70,6 +70,8 @@ class Settings:
     #: 10**8 candidates. A log that looks anonymised and is not is worse than
     #: a log with an empty caller column.
     log_salt: str | None
+    #: Whether turns and call summaries are written to `paths.call_log`.
+    log_calls: bool
     gemini_model: str
     ollama_model: str
     use_local_llm: bool
@@ -204,6 +206,11 @@ DEFAULTS: dict[str, object] = {
     "GEMINI_MODEL": "gemini-3.5-flash-lite",
     "OLLAMA_MODEL": "mistral",
     "USE_LOCAL_LLM": False,
+    # Whether a call writes anonymised JSONL records. On by default: the
+    # evaluation chapter is read out of these, and a turn nobody recorded is a
+    # failure nobody can explain. The test suite turns it off, so the suite
+    # leaves no artefacts in `data/processed/`.
+    "LOG_CALLS": True,
     "STT_BACKEND": "faster-whisper",
     # "small", not "base". Head to head on the same 35 clips: small 0.173 mean
     # WER against base's 0.310, and base collapses on exactly the vocabulary
@@ -628,6 +635,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
     return Settings(
         gemini_api_key=_raw("GEMINI_API_KEY"),
         log_salt=_raw("LOG_SALT"),
+        log_calls=_as_bool("LOG_CALLS"),
         gemini_model=_as_str("GEMINI_MODEL"),
         ollama_model=_as_str("OLLAMA_MODEL"),
         use_local_llm=_as_bool("USE_LOCAL_LLM"),

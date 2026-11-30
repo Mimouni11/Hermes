@@ -188,6 +188,25 @@ class DialogueState:
     #: proposing. It still reaches the provider once, inside the read-back
     #: this call already spoke — see `booking.read_back`.
     patient_name: str | None = None
+    #: Whatever the telephony front-end knows about who is calling, usually a
+    #: number. Never written to disk: `log_call` stores
+    #: `logging_utils.caller_ref()` of it, a salted hash.
+    #:
+    #: `start_call` accepted a `caller_id` argument and dropped it on the
+    #: floor, which is why `patient_alias` was a per-call uuid4 and no
+    #: appointment could be found by its caller. The parameter was never the
+    #: problem; there was nowhere to put the value.
+    caller_id: str | None = None
+    #: ISO timestamp, for the call summary's duration.
+    started_at: str = ""
+    #: Why the call ended, set by `pipeline.end_call` and written with the
+    #: summary. Held rather than logged on the spot because `end_call` runs
+    #: *before* the final turn is appended — a transfer releases its hold and
+    #: then speaks — so a summary written there counts zero turns and lands
+    #: above the turn it summarises.
+    outcome: str | None = None
+    #: Whether the one-per-call summary has been written.
+    summary_logged: bool = False
 
     def record_retry(self, *, audio: bool = False) -> bool:
         """Count a failed turn and return whether the shared retry limit was reached.

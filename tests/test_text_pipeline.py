@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -12,7 +13,7 @@ from qdrant_client.http.exceptions import ResponseHandlingException
 
 from hermes import pipeline
 from hermes.guard.escalation import Priority, Reason
-from hermes.infra import llm
+from hermes.infra import llm, logging_utils
 from hermes.state import Action, OutstandingQuestion
 from hermes.understand import exam_bot, faq_rag, intent_gate
 
@@ -329,3 +330,105 @@ def test_the_gate_does_not_fire_when_the_model_reports_nothing(
 
     assert result.escalation is None and not result.end_call
     assert "post_llm_safety" in result.timings_ms
+
+
+# --------------------------------------------------------------------------
+# Anonymised logging, end to end (WP7 step 4)
+# --------------------------------------------------------------------------
+#
+# `tests/test_pipeline.py` carries `test_every_turn_is_logged` and
+# `test_stage_timings_are_recorded` as stubs behind a blanket skip. They stay
+# skipped: their fixtures (`sine_wav`, `fake_stt`, `fake_llm`) are the audio
+# end-to-end harness, which is not WP7's to build. These two assert the same
+# properties where the text harness already works.
+
+def _logging_to(tmp_path: Path) -> Any:
+    """Turn logging on for one test and point it at a temporary file."""
+    from dataclasses import replace
+
+    from hermes import config
+
+    original = config.get_settings()
+    paths = replace(original.paths, call_log=tmp_path / "calls.jsonl")
+    config.set_settings(replace(original, log_calls=True, paths=paths))
+    return original
+
+
+def test_every_turn_is_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route_text: Callable[..., None],
+) -> None:
+    """One JSONL record per turn, written from `_finish_turn`.
+
+    Placed there rather than at the return sites because every turn funnels
+    through it, so "every turn is logged" is one call that a new branch cannot
+    forget.
+    """
+    from hermes import config
+
+    original = _logging_to(tmp_path)
+    try:
+        route_text(intent_gate.Intent.NEW_APPOINTMENT)
+        monkeypatch.setattr(faq_rag, "search", lambda text: [])
+        monkeypatch.setattr(llm, "complete", lambda prompt, **kwargs: llm.Completion(
+            json.dumps({
+                "reply": "Quel jour ?", "proposed_action": "ask",
+                "proposed_intent": "new_appointment", "slots": {}, "answerable": None,
+                "used_faq_ids": [], "safety_mentions": [], "end_call": False,
+            }), "test", "test", None, None, 0.1, False,
+        ))
+        state = pipeline.start_call()
+        pipeline.run_text_turn("bonjour, je voudrais une IRM du genou droit", state)
+        pipeline.run_text_turn("mon numéro c'est 12 345 678", state)
+        # `end_call` records the outcome; it does not write. A summary written
+        # there would count zero turns, because a closing turn is appended
+        # after it — see `DialogueState.outcome`.
+        pipeline.end_call(state, outcome="finished")
+        assert logging_utils.read_calls() == []
+        pipeline.flush_call_log(state)
+
+        logged = logging_utils.read_turns()
+        calls = logging_utils.read_calls()
+
+        assert len(logged) == 2
+        assert [turn.turn_index for turn in logged] == [1, 2]
+        # The caller's number never reaches the file.
+        assert "12 345 678" not in (tmp_path / "calls.jsonl").read_text(encoding="utf-8")
+        assert "[PHONE]" in logged[1].transcript
+        # One summary per call, however many times it is flushed.
+        pipeline.end_call(state, outcome="finished")
+        pipeline.flush_call_log(state)
+        assert len(logging_utils.read_calls()) == len(calls) == 1
+        assert calls[0].turns == 2 and calls[0].outcome == "finished"
+    finally:
+        config.set_settings(original)
+
+
+def test_stage_timings_are_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route_text: Callable[..., None],
+) -> None:
+    """The per-stage milliseconds reach the log, which is what the report needs."""
+    from hermes import config
+
+    original = _logging_to(tmp_path)
+    try:
+        route_text(intent_gate.Intent.NEW_APPOINTMENT)
+        monkeypatch.setattr(faq_rag, "search", lambda text: [])
+        monkeypatch.setattr(llm, "complete", lambda prompt, **kwargs: llm.Completion(
+            json.dumps({
+                "reply": "Quel jour ?", "proposed_action": "ask",
+                "proposed_intent": "new_appointment", "slots": {}, "answerable": None,
+                "used_faq_ids": [], "safety_mentions": [], "end_call": False,
+            }), "test", "test", None, None, 0.1, False,
+        ))
+        result = pipeline.run_text_turn("une IRM du genou droit", pipeline.start_call())
+
+        logged = logging_utils.read_turns()
+
+        assert len(logged) == 1
+        assert logged[0].stage_timings_ms == result.timings_ms
+        assert {"intent", "agent"} <= set(logged[0].stage_timings_ms)
+        assert all(ms >= 0 for ms in logged[0].stage_timings_ms.values())
+        assert logged[0].intent == "new_appointment"
+        assert logged[0].action is not None
+    finally:
+        config.set_settings(original)

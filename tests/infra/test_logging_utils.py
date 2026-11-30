@@ -13,6 +13,7 @@ scrubber that eats those produces a log nobody can read a failure out of.
 from __future__ import annotations
 
 import datetime
+import json
 from pathlib import Path
 
 import pytest
@@ -191,16 +192,111 @@ def test_a_different_salt_gives_a_different_reference() -> None:
 
 
 # --------------------------------------------------------------------------
-# Writing — WP7 step 4 owns these
+# Writing
 # --------------------------------------------------------------------------
 
-@pytest.mark.skip(reason="log_turn is WP7 step 4")
+def _turn(transcript: str, reply: str = "") -> lu.TurnRecord:
+    return lu.TurnRecord(
+        call_id="call-1", turn_index=1, timestamp="2026-11-30T10:00:00",
+        transcript=transcript, reply=reply, intent="new_appointment",
+        intent_score=0.91, frustration_score=0.01, action="offer_slots",
+        escalated=False, escalation_reason=None, snr_db=18.3,
+        stage_timings_ms={"intent": 12.5, "agent": 840.0}, backend="piper",
+    )
+
+
 def test_logged_turn_contains_no_raw_transcript(tmp_path: Path) -> None:
-    """What reaches the log file is the scrubbed text, never the original."""
-    raise NotImplementedError
+    """What reaches the log file is the scrubbed text, never the original.
+
+    Asserted against the file's bytes, not the scrubber's return value. The
+    distinction is the point: a call site that forgets to scrub is exactly the
+    failure this has to catch, so `log_turn` scrubs again on the way out and
+    this test reads what landed.
+    """
+    target = tmp_path / "calls.jsonl"
+    raw = "je m'appelle Karim Ben Ali, mon numéro c'est 12 345 678"
+
+    # Deliberately unscrubbed on the way in.
+    lu.log_turn(_turn(raw, reply="Je vous propose jeudi 3 décembre à 08:50."), target)
+
+    written = target.read_text(encoding="utf-8")
+
+    assert "Karim" not in written
+    assert "12 345 678" not in written
+    assert "[NAME]" in written and "[PHONE]" in written
+    # The agent's own words are untouched, so a failure stays readable.
+    assert "jeudi 3 décembre à 08:50" in written
 
 
-@pytest.mark.skip(reason="log_turn is WP7 step 4")
 def test_log_lines_are_valid_jsonl(tmp_path: Path) -> None:
     """Every written line parses as a standalone JSON object."""
-    raise NotImplementedError
+    target = tmp_path / "calls.jsonl"
+    lu.log_turn(_turn("bonjour"), target)
+    lu.log_turn(_turn("une IRM du genou"), target)
+    lu.log_call(lu.CallRecord(
+        call_id="call-1", caller_ref=lu.caller_ref("98765432", salt=SALT),
+        started_at="2026-11-30T10:00:00", ended_at="2026-11-30T10:03:00",
+        turns=2, outcome="booked", escalated=False, escalation_reason=None,
+        appointment_id="LQMC2W",
+    ), target)
+
+    lines = target.read_text(encoding="utf-8").splitlines()
+
+    assert len(lines) == 3
+    kinds = [json.loads(line)["kind"] for line in lines]
+    assert kinds == ["turn", "turn", "call"]
+
+
+def test_records_round_trip_through_the_file(tmp_path: Path) -> None:
+    target = tmp_path / "calls.jsonl"
+    lu.log_turn(_turn("une IRM du genou droit"), target)
+    lu.log_call(lu.CallRecord(
+        call_id="call-1", caller_ref="", started_at="a", ended_at="b",
+        turns=1, outcome="booked", escalated=False, escalation_reason=None,
+        appointment_id=None,
+    ), target)
+
+    turns = lu.read_turns(target)
+    calls = lu.read_calls(target)
+
+    assert len(turns) == 1 and len(calls) == 1
+    assert turns[0].stage_timings_ms == {"intent": 12.5, "agent": 840.0}
+    assert turns[0].transcript == "une IRM du genou droit"
+    assert calls[0].outcome == "booked"
+
+
+def test_a_truncated_last_line_does_not_lose_the_rest(tmp_path: Path) -> None:
+    """A log is append-only, and a crash mid-write truncates one line."""
+    target = tmp_path / "calls.jsonl"
+    lu.log_turn(_turn("bonjour"), target)
+    with open(target, "a", encoding="utf-8") as handle:
+        handle.write('{"kind": "turn", "call_id": "call-1"')
+
+    assert len(lu.read_turns(target)) == 1
+
+
+def test_an_unwritable_path_does_not_raise(tmp_path: Path) -> None:
+    """Logging must not be able to end a call.
+
+    A full disk or a read-only mount is an operational problem, and none of
+    them is a reason to stop talking to a caller mid-booking.
+    """
+    blocked = tmp_path / "a-file"
+    blocked.write_text("not a directory", encoding="utf-8")
+
+    lu.log_turn(_turn("bonjour"), blocked / "calls.jsonl")
+
+
+def test_log_event_takes_no_free_text(tmp_path: Path) -> None:
+    """Which is why it needs no scrubbing and can be called from anywhere."""
+    target = tmp_path / "calls.jsonl"
+    lu._append("event", {"call_id": "call-1", "event": "llm_timeout",
+                         "payload": {"budget_s": 2.0}}, target)
+
+    record = json.loads(target.read_text(encoding="utf-8").strip())
+
+    assert record["kind"] == "event" and record["event"] == "llm_timeout"
+
+
+def test_new_call_id_is_unique() -> None:
+    assert lu.new_call_id() != lu.new_call_id()

@@ -13,13 +13,19 @@ nothing identifiable reaches disk, and the audio clips are gitignored.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+
+#: Set once by :func:`setup_logging`, so repeated `get_logger` calls do not
+#: stack handlers and print every line three times.
+_CONFIGURED = False
 
 #: A name the caller announces rather than one we already hold. The frame is
 #: the detector, so `frame` is kept and everything after it is replaced.
@@ -68,12 +74,37 @@ class CallRecord:
 
 def get_logger(name: str = "hermes") -> logging.Logger:
     """Return the configured logger, set up on first call."""
-    ...
+    logger = logging.getLogger(name)
+    if not _CONFIGURED:
+        setup_logging()
+    return logger
 
 
 def setup_logging(level: int = logging.INFO, log_file: str | Path | None = None) -> None:
-    """Configure console and file handlers for the whole package."""
-    ...
+    """Configure console and file handlers for the whole package.
+
+    Idempotent, and it attaches to the `hermes` logger rather than the root
+    one so importing this package does not reconfigure logging for whatever
+    else is in the process.
+    """
+    global _CONFIGURED
+
+    logger = logging.getLogger("hermes")
+    logger.setLevel(level)
+    logger.propagate = False
+    existing = {type(handler) for handler in logger.handlers}
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    if logging.StreamHandler not in existing:
+        console = logging.StreamHandler()
+        console.setFormatter(formatter)
+        logger.addHandler(console)
+    if log_file is not None:
+        target = Path(log_file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(target, encoding="utf-8")
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+    _CONFIGURED = True
 
 
 # --------------------------------------------------------------------------
@@ -296,33 +327,109 @@ def caller_ref(identifier: str, salt: str | None = None) -> str:
 
 def new_call_id() -> str:
     """Return a fresh call id."""
-    ...
+    return uuid4().hex
+
+
+def _log_path(path: str | Path | None) -> Path:
+    from hermes.config import get_settings
+
+    return Path(path) if path else get_settings().paths.call_log
+
+
+def _append(kind: str, payload: dict[str, Any], path: str | Path | None) -> None:
+    """Write one JSON object on one line, and never raise.
+
+    Logging must not be able to end a call. A full disk, a read-only mount or
+    a path that stopped existing are all operational problems, and none of
+    them is a reason to stop talking to a caller mid-booking — so the failure
+    goes to the logger and the turn continues.
+
+    `ensure_ascii=False` because the whole corpus is French and Darija, and a
+    log full of `\\u00e9` is a log nobody reads.
+    """
+    target = _log_path(path)
+    line = json.dumps({"kind": kind, **payload}, ensure_ascii=False, default=str)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError as exc:
+        get_logger().warning("could not write to the call log at %s: %s", target, exc)
 
 
 def log_turn(record: TurnRecord, path: str | Path | None = None) -> None:
-    """Append one scrubbed turn to the JSONL call log."""
-    ...
+    """Append one scrubbed turn to the JSONL call log.
+
+    The record arriving here is expected to be anonymised already — the
+    caller builds it through `scrub` and `scrub_reply` — but this scrubs both
+    text fields again anyway. The cost is a few regex passes on two short
+    strings; the thing it buys is that no future call site can forget. For
+    the one rule in this project that cannot be allowed to fail quietly, that
+    is the right trade, and the scrubbers are idempotent so a second pass over
+    clean text changes nothing.
+    """
+    payload = asdict(record)
+    payload["transcript"] = scrub(record.transcript)
+    payload["reply"] = scrub_reply(record.reply)
+    _append("turn", payload, path)
 
 
 def log_call(record: CallRecord, path: str | Path | None = None) -> None:
     """Append one call summary to the JSONL call log."""
-    ...
+    _append("call", asdict(record), path)
 
 
 def log_event(call_id: str, event: str, payload: dict[str, Any] | None = None) -> None:
-    """Record a one-off event: a backend failure, a cache miss, a retry."""
-    ...
+    """Record a one-off event: a backend failure, a cache miss, a retry.
+
+    Takes no free text, so it needs no scrubbing — which is why it was the
+    first writer built and can be called from anywhere without a review of
+    what might be in the string.
+    """
+    _append("event", {"call_id": call_id, "event": event, "payload": payload or {}}, None)
 
 
 # --------------------------------------------------------------------------
 # Reading back
 # --------------------------------------------------------------------------
 
+def _read(kind: str, path: str | Path | None) -> list[dict[str, Any]]:
+    target = _log_path(path)
+    if not target.is_file():
+        return []
+    rows = []
+    with open(target, encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                # One malformed line must not cost the other thousand. A log
+                # is append-only and a crash mid-write can truncate the last
+                # one; that is not a reason to refuse to read the file.
+                get_logger().warning("skipping a malformed line in %s", target)
+                continue
+            if record.get("kind") == kind:
+                record.pop("kind", None)
+                rows.append(record)
+    return rows
+
+
 def read_turns(path: str | Path | None = None) -> list[TurnRecord]:
-    """Load the logged turns, for the evaluation notebooks."""
-    ...
+    """Load the logged turns.
+
+    `docs/WP7.md` open question 4 asked whether these readers are dead weight,
+    since the "evaluation notebooks" they were specified for do not exist.
+    They earn their place as test infrastructure instead: a round trip through
+    `log_turn` and back is the only way to assert on what actually reached the
+    file rather than on what the scrubber returned, which is the distinction
+    `test_logged_turn_contains_no_raw_transcript` is built on.
+    """
+    return [TurnRecord(**row) for row in _read("turn", path)]
 
 
 def read_calls(path: str | Path | None = None) -> list[CallRecord]:
-    """Load the logged call summaries, for the evaluation notebooks."""
-    ...
+    """Load the logged call summaries. See :func:`read_turns`."""
+    return [CallRecord(**row) for row in _read("call", path)]

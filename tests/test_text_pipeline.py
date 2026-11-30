@@ -55,6 +55,7 @@ def test_unavailable_qdrant_reports_the_dependency(
     result = pipeline.run_text_turn("Je voudrais une IRM.", pipeline.start_call())
     assert result.error == "qdrant_unavailable"
     assert result.escalation is not None and result.escalation.reason is Reason.SYSTEM_ERROR
+    assert result.escalation.transfer_to == "accueil"
 
 
 def test_urgent_text_skips_repair_routing_and_completion(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -68,6 +69,11 @@ def test_urgent_text_skips_repair_routing_and_completion(monkeypatch: pytest.Mon
     assert result.escalation.priority is Priority.IMMEDIATE
     assert result.end_call and state.escalated
     assert result.reply_text and result.decision is None
+    # The handover now says where it went and reads the fixed emergency
+    # script, which names SAMU 190. Both were missing: `transfer_to` was
+    # None on every escalation, and this path spoke a generic sentence.
+    assert result.escalation.transfer_to == "urgence"
+    assert "190" in result.reply_text
 
 
 def test_safety_checks_repaired_text(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -78,6 +84,7 @@ def test_safety_checks_repaired_text(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(llm, "complete", _unexpected)
     result = pipeline.run_text_turn("J'ai un appareil, je me demande ce que ça change.", pipeline.start_call())
     assert result.escalation is not None and result.escalation.reason is Reason.MEDICAL_ADVICE
+    assert result.escalation.transfer_to == "secretariat_medical"
     assert "repaired_safety" in result.timings_ms
 
 

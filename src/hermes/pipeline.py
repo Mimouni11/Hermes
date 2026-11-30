@@ -214,12 +214,10 @@ def _retry_audio(result: TurnResult, state: DialogueState, reply: str, speak: bo
     state.record_frustration(None)
     result.action = Action.ASK
     if state.record_retry(audio=True):
-        reply = intent_gate.DEFAULT_TRANSFER_REPLY
+        result.escalation = escalation.escalate_for(escalation.Reason.AUDIO_QUALITY)
+        reply = result.escalation.script
         result.action = Action.ESCALATE
         result.end_call = True
-        result.escalation = Escalation(
-            True, escalation.Reason.AUDIO_QUALITY, escalation.Priority.NORMAL, reply, None, True,
-        )
         try:
             end_call(state, outcome="transferred")
         except (sqlite3.Error, OSError, agenda.AgendaError) as exc:
@@ -292,8 +290,17 @@ def run_text_turn(
             reply = "Je suis désolé pour l'attente. " + reply
         return _finish_turn(result, state, text, reply, speak)
 
-    def transfer(reason: escalation.Reason, reply: str = intent_gate.DEFAULT_TRANSFER_REPLY,
-                 priority: escalation.Priority = escalation.Priority.NORMAL) -> TurnResult:
+    def transfer(reason: escalation.Reason, reply: str | None = None) -> TurnResult:
+        """Hand the call to a person.
+
+        The words, the priority and the queue all come from the reason, so no
+        caller of this builds a handover sentence. `reply` is for the one case
+        that legitimately overrides: the exam bot's own question, which is
+        more specific than any script keyed by reason could be.
+        """
+        decided = escalation.escalate_for(reason)
+        if reply:
+            decided = replace(decided, script=reply)
         try:
             end_call(state, outcome="transferred")
         except (agenda.AgendaError, sqlite3.Error, OSError) as exc:
@@ -301,8 +308,8 @@ def run_text_turn(
         state.escalated = True
         result.end_call = True
         result.action = Action.ESCALATE
-        result.escalation = Escalation(True, reason, priority, reply, None, True)
-        return finish(reply)
+        result.escalation = decided
+        return finish(decided.script)
 
     def finish_booking(reply: booking.BookingReply) -> TurnResult:
         result.action = reply.action
@@ -373,11 +380,8 @@ def run_text_turn(
         if rule:
             state.record_frustration(None)
             if rule == "urgency":
-                return transfer(escalation.Reason.MEDICAL_URGENCY,
-                                "Je vous passe immédiatement un collègue.",
-                                escalation.Priority.IMMEDIATE)
-            return transfer(escalation.Reason.MEDICAL_ADVICE,
-                            intent_gate.TRANSFER_REPLIES[intent_gate.Intent.MEDICAL_QUESTION])
+                return transfer(escalation.Reason.MEDICAL_URGENCY)
+            return transfer(escalation.Reason.MEDICAL_ADVICE)
 
         caller_exit = bool(_CALL_EXIT.search(routed_text.strip()))
         usable = routed_text.casefold().strip(" .?!") not in ("", "hmm", "euh", "allô", "allo")
@@ -415,7 +419,7 @@ def run_text_turn(
             state.record_frustration(None)
             reason = (escalation.Reason.MEDICAL_ADVICE if intent.intent is intent_gate.Intent.MEDICAL_QUESTION
                       else escalation.Reason.CALLER_REQUEST)
-            return transfer(reason, intent_gate.reply_for(intent))
+            return transfer(reason)
         with _timed(result, "frustration"):
             # A recognised answer to the agent's own question is not scored.
             #
@@ -542,8 +546,7 @@ def run_text_turn(
                 result.exam_id = exam_result.exam_id
             if exam_result.needs_human:
                 result.exam_id = exam_result.exam_id
-                return transfer(escalation.Reason.MEDICAL_ADVICE,
-                                exam_result.question or intent_gate.DEFAULT_TRANSFER_REPLY)
+                return transfer(escalation.Reason.MEDICAL_ADVICE, exam_result.question or None)
     except ResponseHandlingException:
         result.error = "qdrant_unavailable"
         return transfer(escalation.Reason.SYSTEM_ERROR)
@@ -588,7 +591,7 @@ def run_text_turn(
             reason = (escalation.Reason.MEDICAL_ADVICE
                       if proposed_intent is intent_gate.Intent.MEDICAL_QUESTION
                       else escalation.Reason.CALLER_REQUEST)
-            return transfer(reason, intent_gate.TRANSFER_REPLIES[proposed_intent])
+            return transfer(reason)
         if decision.fallback_reason or decision.action is Action.ESCALATE:
             return clarify_uncertainty()
         # `ask` is an answer from the model, not a failure to answer.
@@ -697,10 +700,7 @@ def run_text_turn(
         elif review_intent:
             return clarify_uncertainty()
         else:
-            return transfer(
-                escalation.Reason.OUT_OF_SCOPE,
-                "Je n'ai pas la réponse à cette question. " + intent_gate.DEFAULT_TRANSFER_REPLY,
-            )
+            return transfer(escalation.Reason.OUT_OF_SCOPE)
     existing = intent.intent is intent_gate.Intent.EXISTING_APPOINTMENT
     if existing:
         try:

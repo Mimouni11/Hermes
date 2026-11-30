@@ -20,44 +20,51 @@ from enum import Enum
 from typing import Any
 
 from hermes.agent import AgentDecision, DialogueState
+from hermes.guard.handover import (
+    DEFAULT_ROUTE,
+    DEFAULT_SAFETY_SCRIPT,
+    EMERGENCY_NUMBER,
+    EMERGENCY_SCRIPT,
+    ROUTES,
+    SAFETY_SCRIPTS,
+    Escalation,
+    Priority,
+    Reason,
+    emergency_script,
+    escalate_for,
+    no_escalation,
+    priority_for,
+    route,
+    safety_script,
+)
 from hermes.understand.frustration import FrustrationScore
 from hermes.understand.intent_gate import IntentDecision
 
-
-class Reason(str, Enum):
-    """Why a call is being escalated."""
-
-    CALLER_REQUEST = "caller_request"
-    FRUSTRATION = "frustration"
-    MEDICAL_URGENCY = "medical_urgency"
-    MEDICAL_ADVICE = "medical_advice"
-    RESULTS_REQUEST = "results_request"
-    REPEATED_FAILURE = "repeated_failure"
-    TURN_LIMIT = "turn_limit"
-    OUT_OF_SCOPE = "out_of_scope"
-    AUDIO_QUALITY = "audio_quality"
-    SYSTEM_ERROR = "system_error"
-    AGENT_REQUEST = "agent_request"
-
-
-class Priority(str, Enum):
-    """How fast the handover has to happen."""
-
-    IMMEDIATE = "immediate"
-    HIGH = "high"
-    NORMAL = "normal"
-
-
-@dataclass(frozen=True)
-class Escalation:
-    """The decision to hand a call to a human."""
-
-    escalate: bool
-    reason: Reason | None
-    priority: Priority
-    script: str
-    transfer_to: str | None
-    end_call: bool
+#: The types and the handover script live in :mod:`hermes.guard.handover`, a
+#: leaf module, because the intent gate needs the wording too and this module
+#: imports the intent gate. They are re-exported here so `escalation.Reason`
+#: and `escalation.safety_script()` keep working — this module stays the one
+#: callers import.
+__all__ = [
+    "DEFAULT_ROUTE",
+    "DEFAULT_SAFETY_SCRIPT",
+    "EMERGENCY_NUMBER",
+    "EMERGENCY_SCRIPT",
+    "ROUTES",
+    "SAFETY_SCRIPTS",
+    "Escalation",
+    "Priority",
+    "Reason",
+    "check",
+    "check_transcript",
+    "emergency_script",
+    "escalate_for",
+    "medical_rule_hit",
+    "no_escalation",
+    "priority_for",
+    "route",
+    "safety_script",
+]
 
 
 # --------------------------------------------------------------------------
@@ -396,16 +403,6 @@ def medical_rule_hit(text: str) -> str | None:
     return None
 
 
-def emergency_script() -> str:
-    """Return the fixed words for a suspected emergency: call 15, transferring now."""
-    ...
-
-
-def safety_script(reason: Reason) -> str:
-    """Return the handover wording for a given escalation reason."""
-    ...
-
-
 def check(
     text: str,
     state: DialogueState,
@@ -413,15 +410,11 @@ def check(
     intent: IntentDecision | None = None,
     frustration: FrustrationScore | None = None,
 ) -> Escalation:
-    """Apply every escalation rule to this turn and return the verdict."""
-    ...
+    """Apply every escalation rule to this turn and return the verdict.
 
-
-def route(reason: Reason) -> str:
-    """Return the queue or extension a reason should be transferred to."""
-    ...
-
-
-def no_escalation() -> Escalation:
-    """Return the neutral decision: carry on with the bot."""
-    ...
+    WP7 step 2. The job this does that nothing currently does is re-check the
+    rules against `decision.reply` — the model's own words — on every turn
+    rather than only on turns that propose a booking action. See
+    `docs/WP7.md`, Decision 3.
+    """
+    raise NotImplementedError("WP7 step 2")

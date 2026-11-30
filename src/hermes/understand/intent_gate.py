@@ -24,7 +24,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from hermes.book.dates import is_date_reply
 from hermes.config import get_settings
+from hermes.state import Action as BookingAction
+from hermes.state import (
+    DialogueState, OutstandingQuestion, appointment_reference, is_ordinal_reply, offer_reply_period,
+)
 
 
 class Intent(str, Enum):
@@ -330,23 +335,88 @@ def predict_probabilities(text: str) -> dict[Intent, float]:
 # The decision
 # --------------------------------------------------------------------------
 
+#: Caller intents that establish a call as a booking, recorded on each turn.
+_BOOKING_INTENTS = frozenset({"new_appointment", "existing_appointment"})
+
+
+def booking_under_way(state: DialogueState | None) -> bool:
+    """Whether this call has already established itself as a booking.
+
+    Broader than "a question is outstanding" on purpose. A caller who opens
+    with "j'appelle pour prendre un rendez-vous" and is asked to say more has
+    established the call without any of the five tracked questions being set —
+    and that was the gap the medical floor fell through.
+
+    Anything that only a booking produces counts: a tracked question, a held
+    confirmation, live offers, a remembered exam request, a date preference,
+    a looked-up appointment, or a previous caller turn routed to a booking
+    intent.
+    """
+    if state is None:
+        return False
+    if (
+        state.outstanding_question is not None
+        or state.confirmation is not None
+        or state.live_offers
+        or state.exam_request
+        or state.booking_preference is not None
+        or state.existing_appointment is not None
+        or state.pending_action is not None
+    ):
+        return True
+    return any(
+        turn.intent in _BOOKING_INTENTS
+        for turn in state.turns
+        if turn.role == "caller" and turn.intent
+    )
+
+
+def booking_reply(text: str, state: DialogueState) -> IntentDecision | None:
+    """Recognize a reply to a pending booking question without running the classifier."""
+    booking_intent = (Intent.EXISTING_APPOINTMENT
+                      if state.pending_action in (BookingAction.RESCHEDULE, BookingAction.CANCEL)
+                      else Intent.NEW_APPOINTMENT)
+    action = Action.ROUTE
+    if state.resolve_confirmation(text) is not None:
+        reason = "confirmation_reply"
+    elif state.expects_side_reply(text):
+        reason = "laterality_reply"
+    elif (state.outstanding_question is OutstandingQuestion.REFERENCE
+          and appointment_reference(text, expecting_reference=True)):
+        booking_intent, reason = Intent.EXISTING_APPOINTMENT, "reference_reply"
+    elif (state.outstanding_question is OutstandingQuestion.PATIENT_NAME
+          and state.resolve_patient_name(text)):
+        reason = "name_reply"
+    elif state.outstanding_question is OutstandingQuestion.DATE_PREFERENCE and is_date_reply(text):
+        reason = "date_reply"
+    elif (state.outstanding_question is OutstandingQuestion.SLOT_CHOICE and state.live_offers
+          and (is_ordinal_reply(text) or offer_reply_period(text))):
+        if state.resolve_ordinal(text) is not None or state.resolve_offer_period(text) is not None:
+            reason = "slot_choice"
+        else:
+            action, reason = Action.CLARIFY, "slot_choice_out_of_range"
+    else:
+        return None
+    return IntentDecision(booking_intent, action, 0, 0, 0, None, True, reason, {}, {}, ())
+
+
 def classify(
     text: str,
     top_k: int | None = None,
     lang: str | None = None,
     threshold: float | None = None,
     margin: float | None = None,
+    *,
+    state: DialogueState | None = None,
 ) -> IntentDecision:
     """Route one utterance to an intent, or mark it out of scope.
 
-    Three layers, cheapest and most certain first:
-
-    1. **too short** — "oui", "hmm" and "allô ?" cannot be classified by
-       similarity at all, and are rejected before anything is embedded;
-    2. **the deterministic medical rules**, before any routing. They catch the
+    1. **The deterministic medical rules**, before any routing. They catch the
        pacemaker and pregnancy questions the classifier leaks, and they cost
        nothing;
-    3. **scope**, from the nearest labelled example's cosine similarity. Below
+    2. **Contextual replies and the length guard**. A recognised answer to a
+       pending question skips similarity, as do short fillers and orphaned ordinals.
+    3. **Scope**, from the nearest labelled example's cosine similarity. Below
        τ the caller said something with no precedent in the corpus;
     4. **the classifier**, with an asymmetric floor: if `medical_question`
        clears :attr:`Settings.medical_probability_floor` the turn is medical
@@ -356,7 +426,7 @@ def classify(
        between classes, so the agent asks rather than acts;
     6. the always-transfer intents, then routing.
 
-    Layer 2 runs before scope on purpose. A medical emergency phrased in a way
+    Medical rules run before scope on purpose. A medical emergency phrased in a way
     the corpus has never seen is still a medical emergency, and "I don't
     recognise this" is not an acceptable answer to it.
     """
@@ -393,23 +463,26 @@ def classify(
             neighbours=found,
         )
 
-    # 1. Too short to mean anything on its own.
-    if is_too_short(stripped):
-        return decide(
-            Intent.OUT_OF_SCOPE, Action.REPHRASE,
-            "empty" if not stripped else "too_short", False,
-        )
-
-    # 2. The deterministic medical rules, before any routing. Tier B only:
+    # 1. The deterministic medical rules, before any routing. Tier B only:
     # these are the questions whose answer depends on the caller's own body,
     # device or history, and nothing may override them.
     from hermes.guard import escalation
 
-    rule = escalation.medical_rule_hit(stripped)
+    rule = escalation.medical_rule_hit(stripped) if stripped else None
     if rule:
         return decide(
             Intent.MEDICAL_QUESTION, Action.TRANSFER, f"medical_rule:{rule}", True,
         )
+
+    # 2. Only an answer matching the pending question bypasses retrieval.
+    if state is not None:
+        contextual = booking_reply(stripped, state)
+        if contextual is not None:
+            return contextual
+
+    if is_too_short(stripped) or is_ordinal_reply(stripped):
+        return decide(Intent.OUT_OF_SCOPE, Action.REPHRASE,
+                      "empty" if not stripped else "too_short", False)
 
     # 3. Scope, from the nearest labelled example.
     found = tuple(neighbours_for(stripped, top_k=top_k, lang=lang))
@@ -444,9 +517,36 @@ def classify(
     }
 
     medical = probabilities.get(Intent.MEDICAL_QUESTION, 0.0)
-    looks_medical = (
-        top_intent is Intent.MEDICAL_QUESTION
-        or medical >= settings.medical_probability_floor
+
+    # 4a. The floor stands down mid-booking when the classifier is not
+    # ambivalent.
+    #
+    # Measured failure. Turn 1: "j'appelle pour prendre un rendez-vous".
+    # Turn 2: "c'est pour une IRM, mon médecin m'a fait une ordonnance pour le
+    # genou" — new_appointment 0.660, medical_question 0.253. The floor is
+    # 0.25, so it overrode a 2.6x stronger answer by three thousandths and
+    # transferred a caller who had already said what they wanted.
+    #
+    # Why not gate on `outstanding_question`: there wasn't one. The agent had
+    # replied "Pouvez-vous préciser ce que vous souhaitez faire ?", which is
+    # not one of the five tracked questions, so `is_contextual_reply` had
+    # already declined to bypass. The signal that mattered was the *call*
+    # being a booking, not this turn answering a specific question.
+    #
+    # Deliberately narrow. It needs a booking already under way, a booking
+    # intent on top, and a clear lead — so a cold first utterance is
+    # untouched, and that is where the floor earned its 100% medical recall.
+    # The tier A and tier B rules have already run and returned, so an
+    # implant, a symptom or an emergency never reaches this line.
+    suppressed = (
+        booking_under_way(state)
+        and top_intent in (Intent.NEW_APPOINTMENT, Intent.EXISTING_APPOINTMENT)
+        and medical > 0.0
+        and top_probability >= settings.medical_floor_booking_ratio * medical
+    )
+
+    looks_medical = top_intent is Intent.MEDICAL_QUESTION or (
+        medical >= settings.medical_probability_floor and not suppressed
     )
 
     # 4b. The centre's own written answer beats a *soft* medical call.
@@ -467,9 +567,17 @@ def classify(
                 Intent.INFO, Action.ROUTE, f"faq_policy:{policy}", True,
                 probability=probabilities.get(Intent.INFO, 0.0), **common,
             )
+        overridden = top_intent is not Intent.MEDICAL_QUESTION
+        if overridden:
+            # Report the intent that was overruled, not the ranking's second
+            # place. Before this, a floor override returned
+            # `runner_up=medical_question` — the same intent it had just
+            # chosen — which made the one field you would debug this with
+            # self-contradictory.
+            common = {**common, "runner": top_intent}
         return decide(
             Intent.MEDICAL_QUESTION, Action.TRANSFER,
-            "medical_floor" if top_intent is not Intent.MEDICAL_QUESTION
+            "medical_floor" if overridden
             else "always_transfer:medical_question",
             True, probability=max(medical, top_probability), **common,
         )
@@ -595,6 +703,8 @@ def reply_for(decision: IntentDecision) -> str:
     if decision.action is Action.REPHRASE:
         return OUT_OF_SCOPE_REPLY
     if decision.action is Action.CLARIFY:
+        if decision.reason == "slot_choice_out_of_range":
+            return "Quel créneau parmi ceux que je viens de vous proposer souhaitez-vous ?"
         return clarify_question(decision)
     if decision.action is Action.DECLINE:
         return DECLINE_REPLIES.get(decision.intent, DEFAULT_DECLINE_REPLY)

@@ -11,6 +11,7 @@ author in a week's time.
 | Page | What it covers |
 |---|---|
 | [configuration.md](configuration.md) | `config.py`, the `.env` keys, every threshold and where its value came from |
+| [architecture-migration.md](architecture-migration.md) | The planned role-based package layout, and the exact steps and risks of moving to it |
 | [agenda.md](agenda.md) | The appointment book: slots, multi-slot exams, holds, the booking rules |
 | [audio-test-set.md](audio-test-set.md) | How the 45-clip French test set is built and regenerated |
 | [stt.md](stt.md) | The audio quality gate, the Whisper wrapper, and the measured results |
@@ -18,7 +19,7 @@ author in a week's time.
 | [WP3.md](WP3.md) | Intent gate, the three-layer medical safety split, FAQ retrieval and the answer path |
 | [WP4.md](WP4.md) | Exam identification: the gazetteer, fuzzy matching, the four test sets and the LLM fallback |
 | [WP5.md](WP5.md) | Frustration detection: the lexicon baseline, the torch MLP ensemble, the two levels, and EmoWOZ as a negative result |
-| [WP6.md](WP6.md) | What was deferred on purpose: dialogue state, the merged LLM call |
+| [WP6.md](WP6.md) | **Planned next:** the agent, booking end to end, and the deferred dialogue state |
 
 ## Where the project stands
 
@@ -48,7 +49,7 @@ The appointment book is built and tested ahead of WP6, which needs it.
 
 ```
 src/hermes/        the package: one module per pipeline stage
-scripts/           everything that builds data or measures something
+scripts/           agenda, audio, exams, faq, frustration, intent and lexicon workflows
 tests/             pytest; 139 passing, the rest skipped until implemented
 data/raw/          the corpora (not in git)
 data/audio/        the test clips and their manifest (not in git)
@@ -70,11 +71,11 @@ agent can route a call, answer a question or identify an exam:
 
 ```powershell
 docker compose up -d                              # Qdrant, for the two indexes
-uv run python scripts/build_lexicon.py            # data/processed/lexicon.json
-uv run python scripts/build_exam_index.py         # data/processed/exam_index.json
-uv run python scripts/build_intent_index.py       # the hermes_intents collection
-uv run python scripts/build_faq_index.py          # the hermes_faq collection
-uv run python scripts/train_intent_classifier.py  # models/intent_classifier.joblib
+uv run python scripts/lexicon/build_lexicon.py            # data/processed/lexicon.json
+uv run python scripts/exams/build_exam_index.py         # data/processed/exam_index.json
+uv run python scripts/intent/build_intent_index.py       # the hermes_intents collection
+uv run python scripts/faq/build_faq_index.py          # the hermes_faq collection
+uv run python scripts/intent/train_intent_classifier.py  # models/intent_classifier.joblib
 ```
 
 Without the lexicon the repair layer raises; without `exam_index.json` the

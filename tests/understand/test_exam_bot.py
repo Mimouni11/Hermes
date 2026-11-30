@@ -78,6 +78,14 @@ def test_negated_injection_is_not_read_as_injected(text: str, expected) -> None:
     ("j'ai le droit de passer une IRM du genou", None),
     ("est-ce que j'ai le droit à une IRM du genou ?", None),
     ('les droits du patient', None),
+    # The complement is what makes "droit" the noun. Without it the word is
+    # a side, and this is the commonest answer a caller gives to "droit ou
+    # gauche ?". The first version of the permission pattern matched a bare
+    # "le droit" and swallowed it, so the agent asked twice and transferred.
+    ('le droit je crois', 'droite'),
+    ('euh... le droit je crois', 'droite'),
+    ('le droit', 'droite'),
+    ('le gauche', 'gauche'),
     ('IRM du genou droit', 'droite'),
     ('IRM du genou côté droit', 'droite'),
     ("la radio de ma cheville, celle de droite", 'droite'),

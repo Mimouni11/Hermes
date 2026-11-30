@@ -420,8 +420,50 @@ def reset_model() -> None:
 # Scoring one turn
 # --------------------------------------------------------------------------
 
-def detect(text: str, lang: str = "fr") -> FrustrationScore:
+def detect(
+    text: str, lang: str = "fr", *, contextual_reply: bool = False,
+) -> FrustrationScore:
     """Score one caller turn. CPU only, model loaded once, never raises.
+
+    `contextual_reply` means the caller is answering a question the agent just
+    asked — a side, an ordinal, a date, a yes or no. **Those are not scored**,
+    because the model has never seen one.
+
+    Measured. The training corpus is 180 full sentences and contains no short
+    contextual replies at all, while its frustrated rows include "Non non non,
+    pas ça du tout !". So the model learned that sentence-initial negation
+    means anger:
+
+        0.970  'non'
+        0.881  'non le droit'
+        0.629  'euh... le droit je crois'
+        0.001  'le droit'
+
+    Two soft hits transfer the call, so a caller correcting themselves twice
+    was handed to a human for being annoyed when they were merely answering.
+    Length cannot separate these — "le droit" is two words and scores 0.001,
+    "non le droit" is three and scores 0.881 — so the dialogue context is the
+    only usable signal.
+
+    The same reasoning as `intent_gate.is_too_short()`: short strings embed
+    near short strings whatever they mean, and a similarity model must not be
+    asked to judge them.
+
+    One exception, and it matters: a contextual reply that *also* trips the
+    lexicon is scored in full. "Bon, je répète, le genou DROIT !!" is both an
+    answer to the side question and an explicit complaint, and the whole
+    reason the lexicon exists is that the model scores that one at 0.116.
+    Suppressing it because it happened to answer the question would hand the
+    exception back to the rule it was written to cover. The lexicon is
+    first-person only, so hesitation and self-correction do not reach here.
+    """
+    if contextual_reply and not lexicon_hits(text):
+        return neutral("contextual_reply")
+    return _detect(text, lang)
+
+
+def _detect(text: str, lang: str = "fr") -> FrustrationScore:
+    """Score one caller turn against the model. See `detect`.
 
     French only. Anything else returns level `none` with source
     `unsupported_lang` rather than a number, because the model was trained

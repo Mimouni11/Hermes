@@ -17,12 +17,13 @@ from __future__ import annotations
 import argparse
 import random
 import sys
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from hermes.book import agenda  # noqa: E402
+from hermes.config import CENTRE_OPENING_HOURS as OPENING_HOURS  # noqa: E402
 
 # --------------------------------------------------------------------------
 # The centre
@@ -39,17 +40,6 @@ ROOM_PLAN: list[tuple[str, int, str]] = [
     ("densitométrie", 1, "Densitométrie"),
     ("dentaire", 1, "Panoramique dentaire"),
 ]
-
-#: Opening hours by weekday (Monday = 0). A missing day is closed.
-OPENING_HOURS: dict[int, tuple[time, time]] = {
-    0: (time(8, 0), time(18, 0)),
-    1: (time(8, 0), time(18, 0)),
-    2: (time(8, 0), time(18, 0)),
-    3: (time(8, 0), time(18, 0)),
-    4: (time(8, 0), time(18, 0)),
-    5: (time(8, 0), time(13, 0)),
-    # Sunday (6) is closed.
-}
 
 WEEKS = 2
 

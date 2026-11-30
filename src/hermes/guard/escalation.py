@@ -147,7 +147,31 @@ ABSOLUTE_PATTERNS: tuple[str, ...] = (
     # one scored 0.819 against "dois-je être à jeun".
     r"montre\s+quoi|montrent\s+quoi",
     r"(?:a|ont)\s+vu\s+(?:une?|des)\b",
-    r"c'?est\s+(?:mauvais|bon|inquiétant|anormal)",
+    # `mauvais`, `inquiétant` and `anormal` are unambiguous medical judgement:
+    # nobody says "c'est anormal" to accept an appointment.
+    r"c'?est\s+(?:mauvais|inquiétant|anormal)",
+    # `bon` is not, and bundling it in here was a serious bug. "c'est bon" is
+    # the commonest way to agree in French, so every booking died at the
+    # confirmation step: "oui c'est bon, je confirme" matched this pattern,
+    # fired tier B, released the hold and transferred the call — after four
+    # turns of successful work.
+    #
+    # It only means "is this result acceptable?" next to something that has a
+    # result. So it now needs that anchor, within a short window, in either
+    # order: "le compte rendu, c'est bon ?" and "c'est bon mon scanner ?"
+    # both count; "oui c'est bon, je confirme" does not.
+    r"(?:r[eé]sultat|compte[\s-]rendu|analyse|bilan|image|radio|scanner"
+    r"|irm|[eé]chographie|mammographie|tache|l[eé]sion|nodule)"
+    r"[^.?!]{0,40}c'?est\s+bon",
+    r"c'?est\s+bon[^.?!]{0,40}"
+    r"(?:r[eé]sultat|compte[\s-]rendu|analyse|bilan|image|tache|l[eé]sion"
+    r"|nodule)",
+    # A modality after "c'est bon" only counts when the caller owns it. "c'est
+    # bon mon scanner ?" asks about a finding; "c'est bon pour le scanner de
+    # jeudi" accepts an appointment, and the possessive is the whole
+    # difference between them.
+    r"c'?est\s+bon\s+(?:mon|ma|mes)\s+"
+    r"(?:scanner|radio(?:graphie)?|irm|[eé]chographie|mammographie)",
     r"\bmauvais\s+ou\s+pas\b",
     # Radiation dose is a clinical question, not a price list.
     r"combien\s+de\s+rayons",

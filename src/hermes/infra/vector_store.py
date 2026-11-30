@@ -20,8 +20,10 @@ point when there is least time. Recorded in docs/WP3.md as a deliberate trade.
 from __future__ import annotations
 
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 import numpy as np
 
@@ -34,6 +36,7 @@ from hermes.config import get_settings
 _NAMESPACE = uuid.UUID("6f1d4e8a-6c2a-4a7a-9f2c-3d5b8e9a1c04")
 
 _CLIENTS: dict[tuple[str, int], Any] = {}
+_OVERRIDE_CLIENT: ContextVar[Any | None] = ContextVar("qdrant_override", default=None)
 
 
 @dataclass(frozen=True)
@@ -60,6 +63,9 @@ def point_id(key: str) -> str:
 
 def client(host: str | None = None, port: int | None = None) -> Any:
     """Return a cached Qdrant client."""
+    override = _OVERRIDE_CLIENT.get()
+    if override is not None:
+        return override
     settings = get_settings()
     where = (host or settings.qdrant_host, port or settings.qdrant_port)
 
@@ -77,6 +83,16 @@ def client(host: str | None = None, port: int | None = None) -> Any:
             check_compatibility=False,
         )
     return _CLIENTS[where]
+
+
+@contextmanager
+def using_client(override: Any) -> Iterator[None]:
+    """Use an isolated Qdrant client for the current evaluation context."""
+    token = _OVERRIDE_CLIENT.set(override)
+    try:
+        yield
+    finally:
+        _OVERRIDE_CLIENT.reset(token)
 
 
 #: Remembers whether the server answered, so a suite full of skips does not

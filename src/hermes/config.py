@@ -14,7 +14,21 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, replace
+from datetime import time
 from pathlib import Path
+
+#: Centre hours by weekday (Monday = 0). A missing day is closed.
+CENTRE_OPENING_HOURS: dict[int, tuple[time, time]] = {
+    0: (time(8), time(18)),
+    1: (time(8), time(18)),
+    2: (time(8), time(18)),
+    3: (time(8), time(18)),
+    4: (time(8), time(18)),
+    5: (time(8), time(13)),
+}
+
+RETRY_TRANSFER_THRESHOLD = 2
+SOFT_FRUSTRATION_TRANSFER_THRESHOLD = 2
 
 # --------------------------------------------------------------------------
 # Paths
@@ -94,6 +108,9 @@ class Settings:
     min_utterance_letters: int
     #: P(medical) above which a turn is medical whatever else scores higher.
     medical_probability_floor: float
+    #: How far ahead a booking intent must be, mid-booking, to suppress that
+    #: floor. A ratio, not a probability.
+    medical_floor_booking_ratio: float
     #: FAQ score above which the centre's own answer beats a soft medical call.
     faq_override_threshold: float
     #: Below this top probability the gate asks rather than routes.
@@ -246,6 +263,32 @@ DEFAULTS: dict[str, object] = {
     # the measured leaks were "J'ai un pacemaker, je peux faire l'IRM ?" going
     # to new_appointment.
     "MEDICAL_PROBABILITY_FLOOR": 0.25,
+    # NOT YET CALIBRATED. How far ahead a booking intent must be, *and only
+    # once a booking is already under way*, for the floor above to stand down.
+    #
+    # Measured failure that prompted it. Turn 1: "j'appelle pour prendre un
+    # rendez-vous". Turn 2: "c'est pour une IRM, mon médecin m'a fait une
+    # ordonnance pour le genou" — which the classifier read as
+    # new_appointment 0.660 against medical 0.253. The floor is 0.25, so it
+    # overrode a 2.6x stronger answer by three thousandths and transferred
+    # the call.
+    #
+    # The cause is a corpus neighbour almost identical in words and opposite
+    # in intent: "Mon médecin a demandé une IRM, mais un scanner suffit non ?"
+    # is labelled medical_question and sits at 0.701. Asking whether another
+    # exam would do *is* medical advice; saying where your prescription came
+    # from is not. The embedding cannot separate them.
+    #
+    # So: a ratio rather than a second probability, because what matters is
+    # that the classifier is not ambivalent. 2.0 suppresses the case above
+    # (0.660 / 0.253 = 2.6) and leaves a genuine mid-booking medical question
+    # alone — medical 0.30 against a top of 0.40 is only 1.33 and still
+    # transfers.
+    #
+    # This never applies on a cold first utterance, which is where the floor
+    # earned its 100% medical recall in WP3. The deterministic tier A and
+    # tier B rules run before any of this and are unaffected.
+    "MEDICAL_FLOOR_BOOKING_RATIO": 2.0,
     # A FAQ match this strong may answer a question the classifier called
     # medical. Deliberately above FAQ_ACCEPT_THRESHOLD: reading the centre's
     # own written answer is quoting policy, not practising medicine, but only
@@ -604,6 +647,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         min_utterance_words=_as_int("MIN_UTTERANCE_WORDS"),
         min_utterance_letters=_as_int("MIN_UTTERANCE_LETTERS"),
         medical_probability_floor=_as_float("MEDICAL_PROBABILITY_FLOOR"),
+        medical_floor_booking_ratio=_as_float("MEDICAL_FLOOR_BOOKING_RATIO"),
         faq_override_threshold=_as_float("FAQ_OVERRIDE_THRESHOLD"),
         intent_min_probability=_as_float("INTENT_MIN_PROBABILITY"),
         intent_model_file=_as_str("INTENT_MODEL_FILE"),

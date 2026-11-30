@@ -287,6 +287,13 @@ already hold is not a detection problem.
 parts, case-insensitively, and does not attempt open-ended detection. A general
 detector can be added later as a second pass; it is not what makes the log safe.
 
+**Added in step 3:** announcement frames, for a name a caller gives without
+being asked. "Je m'appelle X", "au nom de X", "Monsieur X" announce a name
+*structurally*, so the frame is the detector and whatever follows it goes.
+That is still not a gazetteer and still not NER — it keys on our own
+vocabulary, not on a list of names — so it inherits none of the problems
+above.
+
 Two consequences worth writing down:
 
 - The agent's own read-back contains the name — *"au nom de Mohamed Ben Salah.
@@ -323,8 +330,22 @@ What separates them is *when*. An appointment is inside the booking horizon —
 **The decision:** a parsed date more than two years before today becomes
 `[DOB]`; a date from today to the booking horizon is kept; anything between is
 replaced, because the project has no use for it and the cost of keeping it is
-unbounded. `book/dates.py` already parses French dates and can be reused rather
-than a second parser written.
+unbounded.
+
+**Corrected during step 3 — `book/dates.py` could not be reused.** This
+section said to reuse it rather than write a second parser. `dates._DATE`
+recognises the forms a caller uses for an *appointment* — ISO, "demain", a
+weekday, "3 décembre" — and has no slash format and no "né le" at all, which
+are the two forms a birth date actually arrives in. The year-threshold *rule*
+carried over; the parser did not, and `logging_utils` has its own three
+patterns.
+
+The threshold also caught the first implementation's worst bug. An optional
+separator in the phone pattern let `\d{2}\d{2}` read "2026" as two digit
+groups, so `2026-12-03` matched as an eight-digit number and **every
+appointment date in the log became `[PHONE]`**. Requiring a separator inside
+each grouped alternative fixes it: a four-digit year can no longer start a
+group.
 
 ## Decision 7 — what a logged turn is allowed to keep
 
@@ -416,9 +437,37 @@ Tests: 24 more, across `tests/guard/test_escalation.py` and
 "pass maker", model reports `pacemaker`, call transfers to
 `secretariat_medical` and no appointment is written. Suite 600 → 624.
 
-**Step 3 — `scrub()` and `caller_ref()`.** The five scrubbers and the salted
-hash. Unskips the eight tests in `tests/infra/test_logging_utils.py`. Reuse
-`book/dates.py` for Decision 6 rather than writing a second date parser.
+**Step 3 — `scrub()` and `caller_ref()`. Done, 30 November.** The scrubbers,
+the salted hash, and `LOG_SALT` in `config.py` and `.env.example`.
+`tests/infra/test_logging_utils.py` went from 8 skipped to 21 passing, with
+the two writer tests left for step 4. Suite 624 → 645.
+
+Phone numbers are matched in the groupings people actually write — 2-3-3 for
+Tunisia, 2-2-2-2(-2) for France, 3-3-2, and unbroken 8- and 10-digit runs,
+with an optional `+216` / `00216`. Separators inside a group are **required**,
+which is what keeps `2026-12-03` out of the pattern.
+
+**One asymmetry came out of measuring, and it is now a rule.** Sweeping the
+full scrubber across the FAQ corpus and every template the agent can speak —
+82 strings — produced exactly one false positive:
+
+```
+Le centre se trouve au 12 avenue de la Liberté, Tunis …
+Le centre se trouve au [ADDRESS], Tunis …
+```
+
+The centre's own address, from the `adresse` entry. Public information the
+agent reads out, and redacting it costs readability for no privacy gain. So
+`scrub_reply()` exists alongside `scrub()` and does **names only**. The reason
+is structural, not a carve-out for one row: every reply a caller hears is
+built by Python from the corpus or a template, so the only personal data that
+can reach one is the patient's name in the read-back — a value the system
+holds, removed by exact match. A caller can say anything, so the transcript
+side gets everything.
+
+Names use the two mechanisms from Decision 4 — known values, plus
+announcement frames ("je m'appelle X", "au nom de X", "Monsieur X") for a name
+given without being asked. No gazetteer, no NER.
 
 **Step 4 — the writers.** `new_call_id()`, `log_event()`, `log_turn()`,
 `log_call()`, `read_turns()`, `read_calls()`, and the wiring in `pipeline.py` —

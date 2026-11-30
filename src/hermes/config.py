@@ -63,6 +63,13 @@ class Settings:
     """Runtime configuration, assembled from `.env` and the defaults below."""
 
     gemini_api_key: str | None
+    #: Salt for the caller hash written to the call log. There is no default
+    #: and `caller_ref` raises without it, deliberately: Tunisian mobile
+    #: numbers are eight digits, so an unsalted SHA-256 of one — or one salted
+    #: with a value that ships in the repository — is recovered by exhausting
+    #: 10**8 candidates. A log that looks anonymised and is not is worse than
+    #: a log with an empty caller column.
+    log_salt: str | None
     gemini_model: str
     ollama_model: str
     use_local_llm: bool
@@ -620,6 +627,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
     load_env(env_file)
     return Settings(
         gemini_api_key=_raw("GEMINI_API_KEY"),
+        log_salt=_raw("LOG_SALT"),
         gemini_model=_as_str("GEMINI_MODEL"),
         ollama_model=_as_str("OLLAMA_MODEL"),
         use_local_llm=_as_bool("USE_LOCAL_LLM"),

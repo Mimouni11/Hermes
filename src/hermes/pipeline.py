@@ -283,6 +283,28 @@ def run_text_turn(
         return result
 
     def finish(reply: str = "") -> TurnResult:
+        # The post-LLM safety gate, on every turn that reached the model.
+        #
+        # Placed here rather than at the twelve escalation sites because every
+        # return path goes through `finish`, so "after the model, before the
+        # reply is spoken" is exactly this line and nowhere else. The guard on
+        # `result.escalation` is what stops `transfer()` — which calls
+        # `finish` itself — from recursing.
+        #
+        # This does not replace the pre-write check in the booking branch.
+        # That one runs before `apply_action` and its job is to stop an
+        # appointment being written; this one runs before a reply is spoken.
+        # Different jobs, and the booking case needs both.
+        if result.escalation is None and result.decision is not None:
+            with _timed(result, "post_llm_safety"):
+                verdict = escalation.check(
+                    routed_text, state, result.decision, result.intent, result.frustration,
+                )
+            _record(result, "post_llm_safety",
+                    rule=verdict.reason.value if verdict.reason else None,
+                    mentions=list(result.decision.safety_mentions))
+            if verdict.escalate and verdict.reason is not None:
+                return transfer(verdict.reason)
         result.exam_id = result.exam_id or state.slots.get("exam_id")
         if result.intent and result.trace is not None:
             _record(result, "final_routing", **asdict(result.intent))

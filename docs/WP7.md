@@ -204,13 +204,73 @@ talk its way past them"*, and for two thirds of the action space that is
 currently not what happens.
 
 **The decision:** `check()` is where this gets fixed. It runs once, immediately
-before the reply is spoken, on every turn regardless of action, and it takes the
-model's own reply text as well as the caller's — because a model that has been
-asked not to give medical advice can still do it in a sentence that contains no
-caller-supplied trigger.
+before the reply is spoken, on every turn regardless of action.
 
-That last point is the only new capability in this package: today the rules only
-ever read what the *caller* said.
+### Corrected during step 2 — the gap was worse, and the fix was different
+
+Two things in the paragraphs above are wrong, and step 2 only works because
+both were checked before anything was built.
+
+**The old post-LLM check could not fire at all.** It is not merely narrow. It
+calls `check_transcript(text, repaired=routed_text)` — the same function, on
+the same two strings, that already ran at the top of the turn, and *without*
+the `safety_flags` the earlier call passes. It is strictly weaker than the
+check before it, so it can never catch anything that one missed. Rule 2's
+post-LLM guarantee was satisfied in letter and empty in substance.
+
+**Re-checking the model's reply would guard nothing.** The claim above — that
+a model can give medical advice in its own sentence — is true, and irrelevant:
+those words are never spoken. `decision.reply` is spoken at exactly one site
+in `pipeline.py`, the `fallback_reason` branch, and on that branch the reply is
+`fallback_decision()`'s fixed "Pouvez-vous répéter, s'il vous plaît ?" — not
+model text. Every reply a caller hears is built by Python: a template, a FAQ
+answer taken verbatim from the corpus, or that sentence. The model's words
+reach `state.turns` and the trace and nothing else.
+
+This also retires the risk logged at the bottom of this page about a post-check
+firing on the centre's own FAQ wording. Nothing reads replies, so `grossesse`
+and `claustrophobie` are never in scope.
+
+**What is genuinely new after the model runs is `safety_mentions`** — the field
+the agent schema already asks for, which `agent.py` parses into
+`AgentDecision.safety_mentions` and nothing reads. That is the post-LLM check.
+
+The value is specific and measured. The rules read the transcript, and the
+transcript is whatever Whisper heard. `METAL_IN_BODY_PATTERNS` says so in its
+own comment: a list of implant nouns "cannot be what a safety net depends on
+when the transcriber mangles exactly these words". Measured, all four missed by
+every transcript rule:
+
+```
+j'ai un pass maker                 -> no rule hit
+j'ai un pass-maker, je peux … ?    -> no rule hit
+عندي بيسمايكر                       -> no rule hit
+andi stimulateur fi qalbi          -> no rule hit
+```
+
+The model sees the repaired text and the whole history, and normalises what it
+understood into a French term. Run that term back through the rules and the net
+catches what the transcript lost.
+
+**The model does not get to escalate.** It reports a term; the term still has
+to match a deterministic rule. That is this page's own constraint on the field
+— *"it informs the conversation; it is not permitted to end it"* — and it is
+the architecture in one function: the model widens what the rules can **see**,
+never what they **decide**.
+
+`WEAK_ADVICE_PATTERNS` is excluded from the mention path. Those phrasings are
+medical only in context — "résultat", "compte-rendu" — and a bare term carries
+none. Measured: eight ordinary terms a model might plausibly list
+(`résultats`, `compte-rendu`, `ordonnance`, `genou`, `IRM`, `jeun`,
+`accompagnant`, `""`) produce no hit.
+
+**Placement.** The gate lives in `pipeline.finish()`, not at the twelve
+escalation sites: every return path goes through `finish`, so "after the model,
+before the reply is spoken" is that one line. A guard on `result.escalation`
+stops `transfer()` — which calls `finish` itself — from recursing. The
+pre-write check in the booking branch **stays**: it runs before `apply_action`
+and its job is to stop an appointment being written, which is a different job
+from stopping a reply being spoken. The booking case needs both.
 
 ## Decision 4 — scrub the name by its known value, not by guessing
 
@@ -337,11 +397,24 @@ What changed behaviourally:
 Tests: `tests/guard/test_handover.py`, 105 cases. Suite went 546 → 600, no
 failures, no control flow changed.
 
-**Step 2 — `check()` and the post-LLM gap.** Build `check()` over the existing
-rules plus the model's reply text, and call it once before the reply is spoken
-on every turn. Tests: a model reply containing medical advice escalates even
-when the caller's turn is innocuous; and the grounded FAQ answer path is
-re-checked.
+**Step 2 — `check()` and the post-LLM gap. Done, 30 November.**
+`check()` and `mentions_rule_hit()` in `guard/escalation.py`, called from
+`pipeline.finish()` on every turn that reached the model.
+
+Not what this page first specified: the model's *reply* is never spoken, so
+checking it guards nothing, and the old post-LLM check was a strictly weaker
+re-run of the pre-LLM one. The real post-LLM input is `safety_mentions`, which
+was parsed and discarded. See the correction under Decision 3.
+
+`intent` and `frustration` stay in `check()`'s signature, unused on purpose:
+WP6 owns the frustration and retry policy in `DialogueState.record_frustration`
+and `record_retry`, it works, and re-deciding it here would give one policy two
+owners.
+
+Tests: 24 more, across `tests/guard/test_escalation.py` and
+`tests/test_text_pipeline.py`, including the end-to-end case — transcript
+"pass maker", model reports `pacemaker`, call transfers to
+`secretariat_medical` and no appointment is written. Suite 600 → 624.
 
 **Step 3 — `scrub()` and `caller_ref()`.** The five scrubbers and the salted
 hash. Unskips the eight tests in `tests/infra/test_logging_utils.py`. Reuse
@@ -400,12 +473,12 @@ the escalation paths are the ones with the least test coverage relative to how
 much they matter — 14 rule tests, and almost nothing on what gets *said*. Step 1
 should add the missing assertions before it moves the strings, not after.
 
-**`check()` re-checking the model's reply will fire on replies built from the
-FAQ.** The centre's own written answers discuss fasting, injections, pacemakers
-and claustrophobia — `claustrophobie` and `grossesse` are real FAQ entries. A
-naive post-check will escalate the agent for correctly reading the centre's own
-policy out loud. The existing `_policy_answer` carve-out in `intent_gate.py`
-exists for exactly this and must be honoured on the reply side too.
+~~**`check()` re-checking the model's reply will fire on replies built from the
+FAQ.**~~ Retired in step 2. Nothing reads replies, because no reply a caller
+hears is the model's — so `claustrophobie` and `grossesse` were never in
+scope. The risk was real for the design this page originally proposed; it
+stopped existing when that design turned out to be guarding text nobody
+speaks.
 
 **The scrubber will be tested on invented data, not real data.** Rule 3 forbids
 real caller data in a fixture, so every anonymisation test is written against

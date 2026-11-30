@@ -276,3 +276,56 @@ def test_an_unanswerable_info_turn_still_transfers_without_a_booking_intent(
 
     assert result.escalation is not None
     assert result.escalation.reason is Reason.OUT_OF_SCOPE
+
+
+def test_a_safety_term_only_the_model_saw_still_transfers(
+    monkeypatch: pytest.MonkeyPatch, route_text: Callable[..., None],
+) -> None:
+    """The post-LLM gate, end to end.
+
+    The transcript says "pass maker", which no rule matches — the pacemaker
+    pattern needs "pace". The model reports `safety_mentions: ["pacemaker"]`,
+    the rules read that, and the call reaches a person.
+
+    Before WP7 this booked an appointment: `safety_mentions` was parsed into
+    `AgentDecision` and never read, and the post-LLM check re-ran the same
+    transcript rules that had already returned nothing.
+    """
+    route_text(intent_gate.Intent.NEW_APPOINTMENT)
+    monkeypatch.setattr(faq_rag, "search", lambda text: [])
+    monkeypatch.setattr(llm, "complete", lambda prompt, **kwargs: llm.Completion(
+        json.dumps({
+            "reply": "Je vérifie les disponibilités.", "proposed_action": "ask",
+            "proposed_intent": "new_appointment", "slots": {}, "answerable": None,
+            "used_faq_ids": [], "safety_mentions": ["pacemaker"], "end_call": False,
+        }), "test", "test", None, None, 0.1, False,
+    ))
+
+    result = pipeline.run_text_turn("j'ai un pass maker, je peux faire l'IRM ?",
+                                    pipeline.start_call())
+
+    assert result.escalation is not None
+    assert result.escalation.reason is Reason.MEDICAL_ADVICE
+    assert result.escalation.transfer_to == "secretariat_medical"
+    assert result.end_call and result.appointment_id is None
+
+
+def test_the_gate_does_not_fire_when_the_model_reports_nothing(
+    monkeypatch: pytest.MonkeyPatch, route_text: Callable[..., None],
+) -> None:
+    """The gate runs on every turn that reached the model, so it has to be quiet."""
+    route_text(intent_gate.Intent.NEW_APPOINTMENT)
+    monkeypatch.setattr(faq_rag, "search", lambda text: [])
+    monkeypatch.setattr(llm, "complete", lambda prompt, **kwargs: llm.Completion(
+        json.dumps({
+            "reply": "Quel jour vous conviendrait ?", "proposed_action": "ask",
+            "proposed_intent": "new_appointment", "slots": {}, "answerable": None,
+            "used_faq_ids": [], "safety_mentions": [], "end_call": False,
+        }), "test", "test", None, None, 0.1, False,
+    ))
+
+    result = pipeline.run_text_turn("je voudrais une IRM du genou droit",
+                                    pipeline.start_call())
+
+    assert result.escalation is None and not result.end_call
+    assert "post_llm_safety" in result.timings_ms

@@ -8,7 +8,7 @@ import pytest
 
 from hermes.agent import AgentDecision, parse_response
 from hermes.book.agenda import Offer
-from hermes.book.dates import DatePreferenceError
+from hermes.book.dates import DatePreference, DatePreferenceError
 from hermes.book.proposals import ProposalError, validate_proposal
 from hermes.state import Action, DialogueState, OutstandingQuestion, PendingConfirmation
 from hermes.understand import exam_bot
@@ -65,12 +65,84 @@ def test_search_uses_verified_exam_and_local_date(
     assert state.slots == {}
 
 
+def test_a_re_search_keeps_the_day_the_caller_already_asked_for(
+    catalogue: exam_bot.ExamIndex, match: exam_bot.ExamMatch,
+) -> None:
+    """`validate_preference` reads one turn, so the call's own day has to persist.
+
+    Measured, in a reschedule: the caller asked for jeudi, was offered three
+    jeudi slots, held one, withdrew it with "oui enfin non, attendez", then
+    said "finalement le premier" — and was read back lundi. Nobody had
+    mentioned lundi since the first search.
+    """
+    state = DialogueState("call")
+    state.booking_preference = DatePreference(
+        start=date(2026, 12, 3), end=date(2026, 12, 3), period="matin",
+    )
+    checked = validate_proposal(proposal(Action.OFFER_SLOTS), "finalement le premier",
+                                state, catalogue, now=NOW, last_day=LAST_DAY,
+                                exam_match=match)
+
+    assert checked is not None and checked.preference is not None
+    assert checked.preference.start == date(2026, 12, 3)
+    assert checked.preference.period == "matin"
+
+
+def test_a_stated_day_replaces_the_one_the_call_was_carrying(
+    catalogue: exam_bot.ExamIndex, match: exam_bot.ExamMatch,
+) -> None:
+    """Answering "Quel autre jour ?" must override, not merge."""
+    state = DialogueState("call")
+    state.booking_preference = DatePreference(
+        start=date(2026, 12, 3), end=date(2026, 12, 3), period="matin",
+    )
+    checked = validate_proposal(proposal(Action.OFFER_SLOTS), "plutôt vendredi",
+                                state, catalogue, now=NOW, last_day=LAST_DAY,
+                                exam_match=match)
+
+    assert checked is not None and checked.preference is not None
+    assert checked.preference.start == date(2026, 12, 4)
+
+
 def test_search_rejects_a_model_date_that_contradicts_the_caller(
     catalogue: exam_bot.ExamIndex, match: exam_bot.ExamMatch,
 ) -> None:
+    """The caller's own words win, and the turn survives.
+
+    This used to raise, which rejected the model's date by throwing away the
+    caller's with it: "jeudi matin" parses correctly, the model answered
+    2026-12-04, and the caller was asked for the day they had just given.
+    Dropping the model's value rejects it just as firmly and keeps the turn.
+    """
+    checked = validate_proposal(proposal(Action.OFFER_SLOTS, day="2026-12-04"), "jeudi matin",
+                                DialogueState("call"), catalogue, now=NOW, last_day=LAST_DAY,
+                                exam_match=match)
+
+    assert checked is not None and checked.preference is not None
+    assert checked.preference.start == date(2026, 12, 3)
+    assert checked.preference.end == date(2026, 12, 3)
+    assert checked.preference.period == "matin"
+
+
+def test_a_model_period_cannot_override_the_caller(
+    catalogue: exam_bot.ExamIndex, match: exam_bot.ExamMatch,
+) -> None:
+    checked = validate_proposal(proposal(Action.OFFER_SLOTS, period="après-midi"), "jeudi matin",
+                                DialogueState("call"), catalogue, now=NOW, last_day=LAST_DAY,
+                                exam_match=match)
+
+    assert checked is not None and checked.preference is not None
+    assert checked.preference.period == "matin"
+
+
+def test_a_date_outside_the_horizon_is_still_refused(
+    catalogue: exam_bot.ExamIndex, match: exam_bot.ExamMatch,
+) -> None:
+    """Dropping the conflict raise must not drop the horizon check with it."""
     with pytest.raises(DatePreferenceError):
-        validate_proposal(proposal(Action.OFFER_SLOTS, day="2026-12-04"), "jeudi matin",
-                          DialogueState("call"), catalogue, now=NOW, last_day=LAST_DAY, exam_match=match)
+        validate_proposal(proposal(Action.OFFER_SLOTS), "le 15 décembre",
+                          DialogueState("call"), catalogue, now=NOW, last_day=LAST_DAY,
+                          exam_match=match)
 
 
 def test_model_cannot_override_a_verified_exam(

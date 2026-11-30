@@ -25,7 +25,7 @@ def _unexpected(*args: Any, **kwargs: Any) -> None:
 def route_text(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
     monkeypatch.setattr(pipeline.lexicon, "repair", lambda text: pipeline.lexicon.RepairResult(text, text))
     monkeypatch.setattr(pipeline, "score_frustration",
-                        lambda text: pipeline.FrustrationScore(0.0, "none", "test"))
+                        lambda text, **kwargs: pipeline.FrustrationScore(0.0, "none", "test"))
 
     def route(intent: intent_gate.Intent, action: intent_gate.Action = intent_gate.Action.ROUTE) -> None:
         verdict = intent_gate.IntentDecision(
@@ -106,7 +106,7 @@ def test_hard_frustration_skips_retrieval_and_completion(
 ) -> None:
     route_text(intent_gate.Intent.INFO)
     monkeypatch.setattr(pipeline, "score_frustration",
-                        lambda text: pipeline.FrustrationScore(1.0, "hard", "test"))
+                        lambda text, **kwargs: pipeline.FrustrationScore(1.0, "hard", "test"))
     monkeypatch.setattr(faq_rag, "search", _unexpected)
     monkeypatch.setattr(llm, "complete", _unexpected)
     result = pipeline.run_text_turn("Vous me faites perdre mon temps !", pipeline.start_call())
@@ -120,7 +120,7 @@ def test_hard_frustration_interrupts_an_active_booking(
     state.outstanding_question = OutstandingQuestion.DATE_PREFERENCE
     monkeypatch.setattr(intent_gate, "classify", _unexpected)
     monkeypatch.setattr(pipeline, "score_frustration",
-                        lambda text: pipeline.FrustrationScore(1.0, "hard", "test"))
+                        lambda text, **kwargs: pipeline.FrustrationScore(1.0, "hard", "test"))
     monkeypatch.setattr(faq_rag, "search", _unexpected)
     monkeypatch.setattr(llm, "complete", _unexpected)
     result = pipeline.run_text_turn("Vous me faites perdre mon temps !", state)
@@ -217,3 +217,55 @@ def test_unresolved_intent_asks_once_then_transfers(
     assert first.action is Action.ASK and not first.end_call
     assert second.escalation and second.escalation.reason is Reason.REPEATED_FAILURE
     assert len(calls) == 2 and all(call["needs_intent_review"] for call in calls)
+
+
+@pytest.mark.parametrize(("proposed", "expected_reason"), [
+    ("new_appointment", "llm_rescue"),
+    ("existing_appointment", "llm_rescue"),
+])
+def test_an_unanswerable_info_turn_is_rescued_by_the_models_intent(
+    monkeypatch: pytest.MonkeyPatch, route_text: Callable[..., None],
+    proposed: str, expected_reason: str,
+) -> None:
+    """A caller who is trying to book must not be transferred for it.
+
+    Measured: "Échographie abdominale", a bare exam name, classified INFO at
+    0.632 because its nearest labelled neighbour is the FAQ question "Je dois
+    être à jeun pour l'échographie abdominale ?". No FAQ entry answered it,
+    so the call was handed to a human and ended — while the model had read it
+    correctly and proposed a booking.
+    """
+    route_text(intent_gate.Intent.INFO)
+    monkeypatch.setattr(faq_rag, "search", lambda text: [])
+    monkeypatch.setattr(llm, "complete", lambda prompt, **kwargs: llm.Completion(
+        json.dumps({
+            "reply": "Souhaitez-vous prendre un rendez-vous ?", "proposed_action": "ask",
+            "proposed_intent": proposed, "slots": {}, "answerable": False,
+            "used_faq_ids": [], "safety_mentions": [], "end_call": False,
+        }), "test", "test", None, None, 0.1, False,
+    ))
+
+    result = pipeline.run_text_turn("Échographie abdominale", pipeline.start_call())
+
+    assert result.escalation is None and not result.end_call
+    assert result.intent is not None and result.intent.reason == expected_reason
+
+
+def test_an_unanswerable_info_turn_still_transfers_without_a_booking_intent(
+    monkeypatch: pytest.MonkeyPatch, route_text: Callable[..., None],
+) -> None:
+    """The rescue is for booking intents only; honest escalation survives."""
+    route_text(intent_gate.Intent.INFO)
+    monkeypatch.setattr(faq_rag, "search", lambda text: [])
+    monkeypatch.setattr(llm, "complete", lambda prompt, **kwargs: llm.Completion(
+        json.dumps({
+            "reply": "Je ne sais pas.", "proposed_action": "ask",
+            "proposed_intent": "info", "slots": {}, "answerable": False,
+            "used_faq_ids": [], "safety_mentions": [], "end_call": False,
+        }), "test", "test", None, None, 0.1, False,
+    ))
+
+    result = pipeline.run_text_turn("Vous faites de la kinésithérapie ?", pipeline.start_call())
+
+    assert result.escalation is not None
+    assert result.escalation.reason is Reason.OUT_OF_SCOPE

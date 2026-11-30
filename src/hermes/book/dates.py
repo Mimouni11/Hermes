@@ -137,20 +137,24 @@ def validate_preference(
     start = parsed.start if parsed else None
     end = parsed.end if parsed else None
     period = parsed.period if parsed else None
-    if model_period is not None:
-        if model_period not in ("matin", "après-midi"):
-            raise DatePreferenceError("invalid model period")
-        if period and period != model_period:
-            raise DatePreferenceError("model period conflicts with caller preference")
+    # The model's day and period fill in what the caller's words did not
+    # say. They never override them, and a disagreement drops the model's
+    # value rather than failing the turn.
+    #
+    # Measured. The caller said "jeudi matin" while three slots for another
+    # day were on the table. `parse_preference` read it correctly as
+    # 2026-12-03 matin; the model returned a different ISO day; the conflict
+    # raised, and a turn the rules had got right came back as "Quel jour et
+    # quel moment vous conviendraient ?" — asking for the day just given.
+    #
+    # Raising was meant to stop a search on a date the caller never asked
+    # for. Ignoring the model's value does that too, and keeps the turn. The
+    # horizon and opening-hours checks below still run on whatever survives,
+    # so a date outside them is still refused.
+    if model_period is not None and period is None and model_period in ("matin", "après-midi"):
         period = model_period
-    if model_day is not None:
-        proposed = _iso_day(model_day)
-        if start is None:
-            start = end = proposed
-        elif not start <= proposed <= end:
-            raise DatePreferenceError("model date conflicts with caller preference")
-        elif not _is_open(proposed, period, now):
-            raise DatePreferenceError("centre is closed for the proposed date or period")
+    if model_day is not None and start is None:
+        start = end = _iso_day(model_day)
     if start is None or end is None:
         return DatePreference(period=period) if period else None
     if start < now.date() or end > last_day:

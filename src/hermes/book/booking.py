@@ -100,6 +100,18 @@ def prepare_existing(state: DialogueState, text: str, suggested: Action) -> Book
                         Action.CONFIRM)
 
 
+def _exam_name(exam_id: str) -> str | None:
+    """The catalogue's French label, or None if the id is not in it.
+
+    None rather than a raise: an unnamed exam is a worse read-back, not a
+    reason to drop offers the agenda has already found and held.
+    """
+    try:
+        return agenda.get_exam(exam_id).name_fr or None
+    except (agenda.UnknownExam, OSError):
+        return None
+
+
 def _find_offers(exam_id: str, preference: DatePreference | None) -> list[agenda.Offer]:
     if preference is None or preference.start is None or preference.end is None:
         period = preference.period if preference else None
@@ -140,7 +152,14 @@ def offer_slots(
                             Action.ASK)
     spoken = ", ".join(f"option {index}, {agenda.format_slot(offer)}"
                        for index, offer in enumerate(offers, start=1))
-    return BookingReply(f"Je peux vous proposer {spoken}. Quel créneau préférez-vous ?", Action.OFFER_SLOTS)
+    # Name the exam. The slot lines carry the room ("IRM 1"), never the exam,
+    # so a caller who corrected the side — "attendez non, c'est marqué gauche
+    # sur l'ordonnance" — heard the offers read again with nothing to say
+    # which exam they were for. The switch had worked; it was simply
+    # inaudible, which is indistinguishable from being ignored.
+    name = _exam_name(exam_id)
+    opening = f"Pour votre {name}, je peux vous proposer" if name else "Je peux vous proposer"
+    return BookingReply(f"{opening} {spoken}. Quel créneau préférez-vous ?", Action.OFFER_SLOTS)
 
 
 def refresh_offers(state: DialogueState, exam_id: str) -> BookingReply:
@@ -193,6 +212,22 @@ def apply(proposal: ValidatedProposal, state: DialogueState, *, existing: bool =
             reference=appointment.ref_code if appointment else None,
             original_slot_id=appointment.slot_id if appointment else None,
         )
+        # A new booking needs a patient before it can be read back.
+        #
+        # Until this existed, `patient_alias` was the call's own uuid4, so a
+        # confirmed appointment named nobody: the single key to the record
+        # was a six-character reference spoken aloud once, and neither the
+        # caller nor the centre could find it again without it.
+        #
+        # A reschedule is exempt — the appointment being moved already
+        # carries the name it was booked under, and asking again would
+        # invite a second, differently-spelled one.
+        if appointment is None and not state.patient_name:
+            state.outstanding_question = OutstandingQuestion.PATIENT_NAME
+            return BookingReply(
+                f"Je vous propose {exam.name_fr}, {agenda.format_slot(offer)}. "
+                f"C'est à quel nom ?", Action.ASK,
+            )
         question = "Vous confirmez le déplacement ?" if appointment else "Vous confirmez ?"
         return BookingReply(
             f"Je vous propose {exam.name_fr}, {agenda.format_slot(offer)}. {question}",
@@ -200,8 +235,12 @@ def apply(proposal: ValidatedProposal, state: DialogueState, *, existing: bool =
         )
     if proposal.action is not Action.BOOK:
         raise ValueError("unsupported new-booking action")
+    # The call id is a last-resort alias, not a fallback worth relying on:
+    # `read_back` is the only route to a confirmation for a new booking and
+    # it cannot be reached without a name.
     reference = agenda.confirm_booking(
-        offer.slot_id, proposal.exam_id, patient_alias=f"Appel {state.call_id}",
+        offer.slot_id, proposal.exam_id,
+        patient_alias=state.patient_name or f"Appel {state.call_id}",
         call_id=state.call_id, require_live_hold=True,
     )
     _complete(state)
@@ -209,6 +248,27 @@ def apply(proposal: ValidatedProposal, state: DialogueState, *, existing: bool =
     if exam.requires_fasting:
         reply += " Cet examen se fait à jeun."
     return BookingReply(reply, Action.BOOK, reference)
+
+
+def read_back(state: DialogueState, name: str) -> BookingReply:
+    """Record the patient's name on the held slot and read the booking back.
+
+    The hold was already taken when the caller chose the slot, so this turn
+    adds the name and nothing else. It is the only route from a held slot to
+    a confirmation for a new booking, which is what guarantees no appointment
+    is ever written without a patient on it.
+    """
+    pending = state.confirmation
+    if pending is None or pending.offer is None:
+        state.outstanding_question = None
+        raise agenda.AgendaError("no held slot to read back")
+    state.patient_name = name
+    state.outstanding_question = OutstandingQuestion.CONFIRMATION
+    exam = agenda.get_exam(pending.exam_id)
+    return BookingReply(
+        f"C'est noté. Donc {exam.name_fr}, {agenda.format_slot(pending.offer)}, "
+        f"au nom de {name}. Vous confirmez ?", Action.CONFIRM,
+    )
 
 
 def _complete(state: DialogueState) -> None:

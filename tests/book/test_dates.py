@@ -41,11 +41,8 @@ def test_parses_preference(text: str, expected: DatePreference | None) -> None:
     ("demain ou jeudi", None, None),
     ("pas jeudi", "2026-12-03", None),
     ("demain", NOW.date().isoformat(), None),
-    ("jeudi matin", "2026-12-03", "après-midi"),
-    ("jeudi", "2026-12-03", "soir"),
     ("quand vous pouvez", "2026-02-31", None),
     ("quand vous pouvez", "20261203", None),
-    ("la semaine prochaine", "2026-12-06", None),
 ])
 def test_rejects_invalid_or_conflicting_preferences(
     text: str, model_day: str | None, model_period: str | None,
@@ -53,6 +50,30 @@ def test_rejects_invalid_or_conflicting_preferences(
     with pytest.raises(DatePreferenceError):
         validate_preference(text, now=NOW, last_day=LAST_DAY,
                             model_day=model_day, model_period=model_period)
+
+
+@pytest.mark.parametrize(("text", "model_day", "model_period", "expected"), [
+    # The model disagrees about the period; the caller said "matin".
+    ("jeudi matin", "2026-12-03", "après-midi", DatePreference(THURSDAY, THURSDAY, "matin")),
+    # The model's period is not a period at all; the caller gave none.
+    ("jeudi", "2026-12-03", "soir", DatePreference(THURSDAY, THURSDAY)),
+    # The model's day is outside the horizon; the caller's range is not.
+    ("la semaine prochaine", "2026-12-06", None,
+     DatePreference(date(2026, 11, 30), date(2026, 12, 6))),
+])
+def test_the_caller_outranks_the_model_without_losing_the_turn(
+    text: str, model_day: str | None, model_period: str | None, expected: DatePreference,
+) -> None:
+    """A disagreement drops the model's value; it does not fail the turn.
+
+    These three raised until a measured call showed what that cost: the
+    caller said "jeudi matin", `parse_preference` read it correctly, the
+    model answered with a different day, and the caller was asked for the
+    day they had just given. The model's value is a fallback for what the
+    caller did not say — never an override of what they did.
+    """
+    assert validate_preference(text, now=NOW, last_day=LAST_DAY,
+                               model_day=model_day, model_period=model_period) == expected
 
 
 def test_checks_remaining_hours_today() -> None:

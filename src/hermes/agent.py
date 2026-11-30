@@ -71,6 +71,13 @@ tiens compte de ce changement avant de proposer une opération.
   examens candidats ou l'examen établi. Si le côté ou le contraste manque,
   pose la question de clarification. Exprime les dates en ISO en utilisant
   today comme date de référence.
+- Remplis toujours les champs que le patient vient de renseigner, même si
+  tu poses une autre question ensuite. Si le patient indique un côté — même
+  avec une hésitation ("euh, le droit je crois") ou en se corrigeant
+  ("non, c'est marqué gauche") — mets laterality. S'il accepte ou refuse ce
+  qui vient d'être lu, mets confirmation. S'il choisit une offre par son
+  rang, mets slot_index. Ces champs servent de secours quand la lecture
+  automatique du message n'a rien reconnu.
 - Propose hold quand le patient choisit une offre. Utilise son numéro tel que
   présenté au patient, en commençant à 1. "Le dernier" désigne la dernière
   offre présentée.
@@ -166,6 +173,14 @@ def response_schema() -> dict[str, Any]:
             "additionalProperties": False,
             "properties": {
                 "exam_id": {"type": ["string", "null"], "minLength": 1},
+                # The side, which the schema had no field for at all. The
+                # agent would ask "le côté droit ou le côté gauche ?" and
+                # then give the model nowhere to put the answer, so when the
+                # deterministic reader missed a phrasing — "euh... le droit
+                # je crois" — the turn was unrecoverable by construction.
+                # The brief asks for "règles et recherche floue d'abord, LLM
+                # en secours"; without this field there was no secours.
+                "laterality": {"enum": ["droite", "gauche", "bilatéral", None]},
                 "day": {"type": ["string", "null"], "pattern": r"^\d{4}-\d{2}-\d{2}$"},
                 "period": {"enum": ["matin", "après-midi", None]},
                 "slot_index": {"type": ["integer", "null"], "minimum": 1},

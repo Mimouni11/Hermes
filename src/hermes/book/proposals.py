@@ -99,6 +99,19 @@ def validate_proposal(
             text, now=now, last_day=last_day, model_day=decision.slots.get("day"),
             model_period=decision.slots.get("period"),
         )
+        # Keep the day the caller already asked for.
+        #
+        # `validate_preference` reads this turn only, so any re-search that
+        # was not itself a date request fell back to the default day.
+        # Measured, in a reschedule: the caller asked for jeudi, was offered
+        # three jeudi slots, held one, withdrew it with "oui enfin non,
+        # attendez", then said "finalement le premier" — and was read back
+        # lundi. Nobody had mentioned lundi since the first search.
+        #
+        # A stated preference still wins, so answering "Quel autre jour ?"
+        # with a new day replaces this rather than being merged with it.
+        if preference is None:
+            preference = state.booking_preference
         return ValidatedProposal(action, exam_id, preference=preference)
 
     if action is Action.HOLD:

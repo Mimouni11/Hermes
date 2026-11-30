@@ -55,6 +55,19 @@ from hermes.understand.intent_gate import IntentDecision
 _CALL_EXIT = re.compile(r"\b(?:au revoir|je rappellerai|tromp[ée] de num[ée]ro)\b[.!]?$", re.IGNORECASE)
 _EXAM_CORRECTION = re.compile(r"\b(?:en fait c est|je me suis trompe d examen)\b")
 
+#: The question to put back to the caller for each pending booking step. Used
+#: both when the turn could not be read at all and when it was a digression
+#: the agent answered — after an answer the booking has to be picked back up,
+#: or the caller is left holding a reply with no next step.
+PENDING_QUESTIONS: dict[OutstandingQuestion, str] = {
+    OutstandingQuestion.CONFIRMATION: "Vous confirmez ce qui vient d'être lu, oui ou non ?",
+    OutstandingQuestion.SLOT_CHOICE: "Quel numéro de créneau choisissez-vous ?",
+    OutstandingQuestion.LATERALITY: exam_bot.SIDE_QUESTION,
+    OutstandingQuestion.DATE_PREFERENCE: "Quel jour et quel moment vous conviendraient ?",
+    OutstandingQuestion.REFERENCE: "Quelle est la référence de votre rendez-vous ?",
+    OutstandingQuestion.PATIENT_NAME: "C'est à quel nom ?",
+}
+
 @dataclass
 class TurnResult:
     """Everything one turn produced, for the UI, the logs and the tests."""
@@ -78,11 +91,13 @@ class TurnResult:
     trace: dict[str, Any] | None = None
 
 
-def score_frustration(text: str, lang: str = "fr") -> FrustrationScore:
+def score_frustration(
+    text: str, lang: str = "fr", *, contextual_reply: bool = False,
+) -> FrustrationScore:
     """Score the caller's frustration without mutating dialogue state."""
     from hermes.understand import frustration
 
-    return frustration.detect(text, lang=lang)
+    return frustration.detect(text, lang=lang, contextual_reply=contextual_reply)
 
 
 def start_call(caller_id: str | None = None) -> DialogueState:
@@ -115,6 +130,46 @@ def _booking_snapshot(state: DialogueState) -> dict[str, Any]:
         "retry_counts": {"audio": state.audio_retries, "other": state.failed_matches,
                          "soft_frustration": state.consecutive_soft_hits},
     }
+
+
+def corrected_side(state: DialogueState, text: str) -> str | None:
+    """The sibling exam when the caller changes their mind about the side.
+
+    Measured failure. The caller said "droit", three right-knee slots were
+    offered, then: "attendez non, c'est marqué gauche sur l'ordonnance,
+    pardon". Nothing re-identified the exam — the turn routed through
+    `llm_context` rather than `laterality_reply`, so `exam_text` stayed None —
+    and the model returned the established `EX034` unchanged while its own
+    reply said "genou gauche". The call went on to read back "IRM du genou
+    droit" for confirmation.
+
+    Resolved with WP4's own structure rather than by re-running
+    identification: a lateral pair shares one base, so an established exam
+    plus a new side is a lookup, not a search. Re-identifying from
+    "c'est marqué gauche sur l'ordonnance" could drift to another exam
+    entirely, because the sentence names no body part.
+
+    Returns None unless the caller named a side, an exam is established, that
+    exam has a sibling, and the side actually differs — so an incidental
+    "à droite de l'entrée" cannot move a booking.
+    """
+    exam_id = state.slots.get("exam_id")
+    if not exam_id:
+        return None
+    side = exam_bot.laterality_in(text)
+    if side is None:
+        return None
+
+    index = exam_bot.get_index()
+    exam = index.exams.get(exam_id)
+    if exam is None or exam.laterality == side:
+        return None
+    base = index.base_for(exam_id)
+    if base is None or not base.needs_side:
+        return None
+
+    swapped, _reason = exam_bot.resolve(base, side, exam.contrast, index)
+    return swapped if swapped and swapped != exam_id else None
 
 
 def _record(result: TurnResult, stage: str, **data: Any) -> None:
@@ -260,15 +315,8 @@ def run_text_turn(
     def clarify_uncertainty() -> TurnResult:
         if state.record_retry():
             return transfer(escalation.Reason.REPEATED_FAILURE)
-        questions = {
-            OutstandingQuestion.CONFIRMATION: "Vous confirmez ce qui vient d'être lu, oui ou non ?",
-            OutstandingQuestion.SLOT_CHOICE: "Quel numéro de créneau choisissez-vous ?",
-            OutstandingQuestion.LATERALITY: exam_bot.SIDE_QUESTION,
-            OutstandingQuestion.DATE_PREFERENCE: "Quel jour et quel moment vous conviendraient ?",
-            OutstandingQuestion.REFERENCE: "Quelle est la référence de votre rendez-vous ?",
-        }
         result.action = Action.ASK
-        return finish(questions.get(
+        return finish(PENDING_QUESTIONS.get(
             state.outstanding_question, "Pouvez-vous préciser ce que vous souhaitez faire ?",
         ))
 
@@ -369,7 +417,19 @@ def run_text_turn(
                       else escalation.Reason.CALLER_REQUEST)
             return transfer(reason, intent_gate.reply_for(intent))
         with _timed(result, "frustration"):
-            result.frustration = score_frustration(routed_text)
+            # A recognised answer to the agent's own question is not scored.
+            #
+            # "euh... le droit je crois" and "bon, alors le deuxième créneau"
+            # carry hesitation and resignation that the model reads as mild
+            # annoyance, and three of those in a call transferred callers who
+            # were cooperating. The gate is deliberately `context_hint`, not
+            # "a question is outstanding": a non-None hint means
+            # `booking_reply` recognised this turn as the answer. An
+            # unprompted complaint never produces a hint, so it is still
+            # scored normally.
+            result.frustration = score_frustration(
+                routed_text, contextual_reply=context_hint is not None,
+            )
         if result.trace is not None:
             _record(result, "frustration", **asdict(result.frustration))
         if state.record_frustration(result.frustration.level):
@@ -378,6 +438,39 @@ def run_text_turn(
             state.reset_retries()
             result.action = Action.REFUSE
             return finish(intent_gate.reply_for(intent))
+        # The name is read here, before the provider is called.
+        #
+        # A name needs no interpreting, so this turn costs no LLM call and
+        # the name itself is never sent as a field: it lives on
+        # `state.patient_name`, not in `slots`, so it stays out of
+        # `known_slots` on every later turn.
+        #
+        # It is not secret from the provider, and claiming otherwise would
+        # be false. The caller speaks it, so it is in that turn's `caller`
+        # string, and the read-back repeats it, so it stays in `history` for
+        # the rest of the call. What this buys is that it is sent as part of
+        # what was *said*, once, rather than carried as a structured field
+        # on every turn — and that it never reaches the transcript on disk,
+        # which the scrubber handles.
+        #
+        # The safety rules above have already run on this text, and
+        # frustration has already been scored and acted on, so an emergency
+        # or a fed-up caller never reaches here.
+        if state.outstanding_question is OutstandingQuestion.PATIENT_NAME and not caller_exit:
+            given = state.resolve_patient_name(routed_text)
+            if given is not None:
+                try:
+                    with _timed(result, "agenda"):
+                        read = booking.read_back(state, given)
+                except (agenda.AgendaError, sqlite3.Error, OSError) as exc:
+                    result.error = type(exc).__name__
+                    return transfer(escalation.Reason.SYSTEM_ERROR)
+                _record(result, "patient_name", recorded=True)
+                return finish_booking(read)
+            if state.record_retry():
+                return transfer(escalation.Reason.REPEATED_FAILURE)
+            result.action = Action.ASK
+            return finish(PENDING_QUESTIONS[OutstandingQuestion.PATIENT_NAME])
         review_intent = (
             use_llm and intent.action in (intent_gate.Action.CLARIFY, intent_gate.Action.REPHRASE)
             and intent.reason not in ("empty", "slot_choice_out_of_range")
@@ -425,6 +518,21 @@ def run_text_turn(
         elif (intent.intent is intent_gate.Intent.NEW_APPOINTMENT and intent.reason == "routed"
               or review_intent and explicit_exam and not caller_exit):
             exam_text = routed_text
+        if exam_text is None:
+            # A side correction on a turn that reached neither branch above.
+            # The stale offers and any held slot belong to the old exam, so
+            # they go with it — otherwise "le deuxième" would pick a
+            # right-knee slot after the caller had switched to the left.
+            swapped = corrected_side(state, routed_text)
+            if swapped:
+                previous = state.slots.get("exam_id")
+                booking.release_confirmation(state)
+                state.live_offers = ()
+                state.slots["exam_id"] = swapped
+                result.exam_id = swapped
+                if result.trace is not None:
+                    _record(result, "exam_correction", was=previous,
+                            now=swapped, side=exam_bot.laterality_in(routed_text))
         if exam_text is not None:
             with _timed(result, "exam"):
                 exam_result = exam_bot.identify(exam_text, repair=False, use_llm=False)
@@ -481,7 +589,38 @@ def run_text_turn(
                       if proposed_intent is intent_gate.Intent.MEDICAL_QUESTION
                       else escalation.Reason.CALLER_REQUEST)
             return transfer(reason, intent_gate.TRANSFER_REPLIES[proposed_intent])
-        if decision.fallback_reason or decision.action in (Action.ASK, Action.ESCALATE):
+        if decision.fallback_reason or decision.action is Action.ESCALATE:
+            return clarify_uncertainty()
+        # `ask` is an answer from the model, not a failure to answer.
+        #
+        # Measured failure. Turn 1: "bonjour, j'appelle pour prendre un
+        # rendez-vous s'il vous plaît" — the classifier split
+        # human_request 0.362 / new_appointment 0.326 and clarified. The model
+        # read it correctly, proposed `new_appointment`, and proposed `ask`
+        # because it still needed the exam. Both were discarded, so the turn
+        # went into the history as `human_request`, `booking_under_way` stayed
+        # false, and on turn 2 the 0.25 medical floor transferred a caller for
+        # saying "mon médecin m'a fait une ordonnance pour le genou". Sending
+        # the same two sentences in one turn worked, which is what gave the
+        # bug away: nothing was wrong with the words, only with the turn
+        # boundary.
+        #
+        # Both booking intents are let through; the rest lead to code that
+        # expects a decided action, and `ask` is not one.
+        #
+        # `existing_appointment` was added after a measured reschedule.
+        # The caller withdrew a held slot with "oui enfin non, attendez",
+        # which correctly released the hold — and `hold` had already cleared
+        # `live_offers`, so when they said "finalement le premier" there was
+        # nothing for the ordinal to refer to. The model still had the three
+        # jeudi offers in its history and asked the right question,
+        # "souhaitez-vous le premier créneau de jeudi ?", which this gate
+        # discarded for the generic "Quel jour et quel moment ?" and charged
+        # a retry for. Letting it through reaches `waiting_to_search`, which
+        # re-runs the search the caller is already talking about.
+        if (decision.action is Action.ASK and proposed_intent not in (
+                intent_gate.Intent.NEW_APPOINTMENT,
+                intent_gate.Intent.EXISTING_APPOINTMENT)):
             return clarify_uncertainty()
         if (proposed_intent is intent_gate.Intent.UNKNOWN
                 and decision.action in (Action.HOLD, Action.BOOK, Action.OFFER_SLOTS,
@@ -500,26 +639,80 @@ def run_text_turn(
             intent, intent=proposed_intent, action=intent_gate.Action.ROUTE,
             reason="llm_context", in_scope=True,
         )
-    if intent.intent is intent_gate.Intent.INFO and not decision.fallback_reason:
+    # A grounded answer is grounded whatever the intent ended up as.
+    #
+    # Measured failure. Mid-booking, slots already offered: "est-ce que je
+    # dois être à jeun pour ça ?". The FAQ returned `jeun` at 0.883, the model
+    # answered from it and kept the booking by proposing `new_appointment` —
+    # which is correct, a digression does not end the appointment. But the
+    # answer was only readable under `intent is INFO`, so the turn fell past
+    # it, burned a retry and replied "Quel numéro de créneau choisissez-vous ?"
+    # The caller's question was answered by the system and then thrown away.
+    #
+    # The grounding check is unchanged and still does the work: the reply is
+    # built from the centre's own FAQ text, and `used_faq_ids` must be a
+    # subset of what the search actually returned this turn. The model
+    # chooses which entry applies; it never supplies the words.
+    grounded_answer: str | None = None
+    if (not decision.fallback_reason and decision.action is Action.ANSWER
+            and decision.answerable and decision.used_faq_ids):
         grounded = {hit.faq_id: hit.entry.answer for hit in (faq_hits or [])}
-        if (decision.action is Action.ANSWER and decision.answerable
-                and decision.used_faq_ids and set(decision.used_faq_ids) <= grounded.keys()):
-            state.reset_retries()
-            result.action = Action.ANSWER
+        if set(decision.used_faq_ids) <= grounded.keys():
             answers = dict.fromkeys(grounded[key] for key in decision.used_faq_ids)
-            return finish(" ".join(answers))
-        if review_intent:
+            grounded_answer = " ".join(answers)
+    if grounded_answer is not None:
+        state.reset_retries()
+        result.action = Action.ANSWER
+        # Hand the booking back. Without this the caller gets the answer and
+        # silence, having been asked nothing, with offers still live.
+        pending = PENDING_QUESTIONS.get(state.outstanding_question)
+        return finish(f"{grounded_answer} {pending}" if pending else grounded_answer)
+
+    if intent.intent is intent_gate.Intent.INFO and not decision.fallback_reason:
+        # The model gets a say before the call is given up on.
+        #
+        # Measured. "Échographie abdominale", a bare exam name and nothing
+        # else, classified INFO at 0.632: its nearest labelled neighbour is
+        # the FAQ question "Je dois être à jeun pour l'échographie
+        # abdominale ?", so naming an exam looks like asking about one. No
+        # FAQ entry answered it, and this branch transferred the caller.
+        #
+        # The model had read it correctly — `new_appointment`, with the reply
+        # "Souhaitez-vous prendre un rendez-vous pour cette échographie
+        # abdominale ?" — and was never consulted, because a confident
+        # classifier verdict skips `review_intent` entirely. Transferring
+        # someone who is trying to book is the worst outcome on that turn,
+        # and it ends the call.
+        #
+        # Only the two booking intents are honoured, and only to continue the
+        # call. `medical_question` and `human_request` still transfer through
+        # `ALWAYS_TRANSFER` above, which runs before any of this.
+        rescued = intent_gate.Intent.from_label(decision.raw.get("proposed_intent", ""))
+        if rescued in (intent_gate.Intent.NEW_APPOINTMENT,
+                       intent_gate.Intent.EXISTING_APPOINTMENT):
+            intent = result.intent = replace(
+                intent, intent=rescued, action=intent_gate.Action.ROUTE,
+                reason="llm_rescue", in_scope=True,
+            )
+        elif review_intent:
             return clarify_uncertainty()
-        return transfer(escalation.Reason.OUT_OF_SCOPE,
-                        "Je n'ai pas la réponse à cette question. " + intent_gate.DEFAULT_TRANSFER_REPLY)
+        else:
+            return transfer(
+                escalation.Reason.OUT_OF_SCOPE,
+                "Je n'ai pas la réponse à cette question. " + intent_gate.DEFAULT_TRANSFER_REPLY,
+            )
     existing = intent.intent is intent_gate.Intent.EXISTING_APPOINTMENT
     if existing:
         try:
             with _timed(result, "appointment_lookup"):
                 setup = booking.prepare_existing(state, text, decision.action)
+            # Not `result=`: that is `_record`'s own first parameter, and the
+            # collision raised TypeError on every reschedule and cancel that
+            # reached a lookup — trace enabled or not, since the arguments are
+            # bound before the `trace is None` check inside.
             _record(result, "appointment_lookup", reference=state.slots.get("reference"),
                     matched=state.existing_appointment is not None,
-                    result=setup.action if setup else None)
+                    lookup=setup.action if setup else None)
         except (agenda.AgendaError, sqlite3.Error, OSError) as exc:
             result.error = type(exc).__name__
             return transfer(escalation.Reason.SYSTEM_ERROR)
@@ -611,11 +804,34 @@ def run_text_turn(
         return finish(decision.reply)
 
     if intent.intent is intent_gate.Intent.NEW_APPOINTMENT and decision.action is Action.ASK:
+        result.action = Action.ASK
+        # A question already on the table outranks any new one.
+        #
+        # Measured regression, mine. Three offers live at `slot_choice`, the
+        # caller said "c'est bon, allez-y", and the model asked exactly the
+        # right thing — "Lequel de ces créneaux préférez-vous ?" — while the
+        # branch below overwrote `slot_choice` with `date_preference` and
+        # asked for a day the caller had already given. Moving a call
+        # backwards is worse than repeating a question, because the offers
+        # stay live while the state says they are not being chosen from.
+        pending = PENDING_QUESTIONS.get(state.outstanding_question)
+        # Never ask it if it cannot be answered. "Quel numéro de créneau
+        # choisissez-vous ?" against an empty offer list is not a question.
+        if state.outstanding_question is OutstandingQuestion.SLOT_CHOICE and not state.live_offers:
+            pending = None
+        if pending is not None:
+            return finish(pending)
         if exam_result and exam_result.status is exam_bot.Status.MATCHED and not state.confirmation:
             state.slots["exam_id"] = exam_result.exam_id
             state.outstanding_question = OutstandingQuestion.DATE_PREFERENCE
-        result.action = Action.ASK
-        return finish("Quel jour et quel moment vous conviendraient ?")
+            return finish("Quel jour et quel moment vous conviendraient ?")
+        # No exam established, so a date is the wrong question. Asking it
+        # anyway sets no pending question and leaves the caller to guess what
+        # the agent still needs.
+        if state.slots.get("exam_id"):
+            state.outstanding_question = OutstandingQuestion.DATE_PREFERENCE
+            return finish("Quel jour et quel moment vous conviendraient ?")
+        return finish(exam_bot.EXAM_QUESTION)
     if review_intent:
         return clarify_uncertainty()
     result.action = Action.ASK
@@ -639,9 +855,26 @@ def _booking_proposal(
         and state.pending_action is Action.RESCHEDULE and state.existing_appointment is not None
         and not state.live_offers and pending is None
     )
+    # A slot choice is pending and there is nothing to choose from.
+    #
+    # `corrected_side` invalidates the offers when the caller changes the
+    # exam under them — they were found for the old one — but the pending
+    # question survives, so the state says "pick an option" with no options
+    # in it. Measured: the caller corrected the side after three right-knee
+    # slots were read out and was asked "Quel numéro de créneau
+    # choisissez-vous ?" against an empty list.
+    #
+    # Searching again is the only sensible move: the caller has not changed
+    # their mind about wanting an appointment, only about which exam.
+    stale_choice = bool(
+        state.outstanding_question is OutstandingQuestion.SLOT_CHOICE
+        and not state.live_offers
+        and state.slots.get("exam_id")
+        and pending is None
+    )
     can_search_locally = bool(
         decision.fallback_reason and exam_result and exam_result.status is exam_bot.Status.MATCHED
-    ) or intent.reason == "date_reply" or waiting_to_search
+    ) or intent.reason == "date_reply" or waiting_to_search or stale_choice
     if (decision.action is Action.ASK and exam_result and exam_result.status is exam_bot.Status.MATCHED):
         try:
             stated_preference = parse_preference(text, today=today)
@@ -651,7 +884,47 @@ def _booking_proposal(
             can_search_locally = True
     if can_search_locally and decision.action is not Action.OFFER_SLOTS:
         return replace(decision, action=Action.OFFER_SLOTS, slots={})
-    return decision
+    return _model_slot_fallback(decision, text, state)
+
+
+def _model_slot_fallback(
+    decision: AgentDecision, text: str, state: DialogueState,
+) -> AgentDecision:
+    """LLM en secours: take the model's slot when the readers found nothing.
+
+    The brief asks for "règles et recherche floue d'abord, LLM en secours".
+    The first half was built and the second was not: when
+    `exam_bot.laterality_in` missed a phrasing there was no second chance, so
+    the agent asked the same question again and the retry counter transferred
+    the call. The model had understood — its reply said "genou gauche" — but
+    the schema had no field for it to say so, and nothing consulted it.
+
+    Deliberately last. Every deterministic branch above has already returned
+    by the time this runs, so the rules keep their priority exactly as the
+    brief specifies; this only ever fires where they produced nothing.
+    """
+    if state.outstanding_question is not OutstandingQuestion.LATERALITY:
+        return decision
+    if exam_bot.laterality_in(text) is not None:
+        return decision  # the reader managed it; nothing to rescue
+
+    side = decision.slots.get("laterality")
+    if side not in ("droite", "gauche", "bilatéral") or not state.exam_request:
+        return decision
+
+    # Resolve through the catalogue rather than trusting the model's
+    # `exam_id`: it has already returned `irm_genou` and a stale `EX034`
+    # after a correction, so the side is taken and the identifier is not.
+    spoken = {"droite": "droit", "gauche": "gauche", "bilatéral": "des deux"}[side]
+    resolved = exam_bot.identify(
+        f"{state.exam_request}. {spoken}", repair=False, use_llm=False,
+    )
+    if resolved.status is not exam_bot.Status.MATCHED or not resolved.exam_id:
+        return decision
+
+    state.slots["exam_id"] = resolved.exam_id
+    state.outstanding_question = None
+    return replace(decision, action=Action.OFFER_SLOTS, slots={})
 
 
 def run_call(

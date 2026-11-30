@@ -12,6 +12,7 @@ from hermes import pipeline
 from hermes.book import agenda
 from hermes.infra import llm
 from hermes.state import Action, DialogueState, OutstandingQuestion
+from hermes.pipeline import TurnResult
 from hermes.understand import exam_bot, faq_rag, intent_gate
 
 
@@ -52,7 +53,7 @@ def booking_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DialogueSta
     monkeypatch.setattr(exam_bot, "identify", lambda *args, **kwargs: match)
     monkeypatch.setattr(pipeline.lexicon, "repair", lambda text: pipeline.lexicon.RepairResult(text, text))
     monkeypatch.setattr(pipeline, "score_frustration",
-                        lambda text: pipeline.FrustrationScore(0.0, "none", "test"))
+                        lambda text, **kwargs: pipeline.FrustrationScore(0.0, "none", "test"))
     classify = intent_gate.classify
 
     def route(text: str, **kwargs: Any) -> intent_gate.IntentDecision:
@@ -80,14 +81,29 @@ def booking_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DialogueSta
     return pipeline.start_call()
 
 
+#: The name every new booking in these tests is made under.
+_PATIENT = "Jean Dupont"
+
+
+def _give_name(state: DialogueState, name: str = _PATIENT) -> TurnResult:
+    """Answer "C'est à quel nom ?" and take the read-back that follows."""
+    assert state.outstanding_question is OutstandingQuestion.PATIENT_NAME
+    held = pipeline.run_text_turn(name, state)
+    assert held.action is Action.CONFIRM and held.appointment_id is None
+    assert "Vous confirmez" in held.reply_text and name in held.reply_text
+    return held
+
+
 def _choose_last(state: DialogueState, choice: str = "le dernier") -> agenda.Offer:
     offered = pipeline.run_text_turn("Une IRM du genou droit", state)
     assert offered.action is Action.OFFER_SLOTS
     assert len(state.live_offers) == 3 and "option 3" in offered.reply_text
     offer = state.live_offers[-1]
-    held = pipeline.run_text_turn(choice, state)
-    assert held.action is Action.CONFIRM and held.appointment_id is None
-    assert "Vous confirmez" in held.reply_text
+    # Choosing a slot holds it and asks who the appointment is for. A new
+    # booking cannot be read back, let alone confirmed, without a name.
+    asked = pipeline.run_text_turn(choice, state)
+    assert asked.action is Action.ASK and asked.appointment_id is None
+    _give_name(state)
     assert agenda.counts_by_status().get("booked", 0) == 0
     assert all(agenda.get_slot(slot_id).call_id == state.call_id for slot_id in offer.slot_ids)
     return offer
@@ -129,16 +145,155 @@ def test_slot_choice_after_faq_keeps_the_exam_and_offers(
             "safety_mentions": [], "end_call": False,
         }
         if not answering:
-            assert {"role": "agent", "text": entry.answer} in context["history"]
+            assert {"role": "agent", "text": answered} in context["history"]
         return llm.Completion(json.dumps(payload), "test", "test", None, None, 0.1, False)
 
     monkeypatch.setattr(intent_gate, "classify", no_intent_classifier)
     monkeypatch.setattr(llm, "complete", complete)
-    assert pipeline.run_text_turn(faq, booking_call).reply_text == entry.answer
+    # The answer hands the booking back. Returning it on its own left the
+    # caller with a fact and no question while three offers were still live.
+    answered = f"{entry.answer} {pipeline.PENDING_QUESTIONS[OutstandingQuestion.SLOT_CHOICE]}"
+    assert pipeline.run_text_turn(faq, booking_call).reply_text == answered
     assert booking_call.live_offers == offers
-    result = pipeline.run_text_turn(choice, booking_call)
-    assert result.action is Action.CONFIRM
+    assert pipeline.run_text_turn(choice, booking_call).action is Action.ASK
+    _give_name(booking_call)
     assert booking_call.confirmation and booking_call.confirmation.offer == offers[1]
+
+
+def test_a_digression_is_answered_when_the_model_keeps_the_booking(
+    booking_call: DialogueState, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A grounded answer is grounded whatever intent the turn ended up as.
+
+    Measured failure, mid-booking with slots live: "est-ce que je dois etre a
+    jeun pour ca ?". The FAQ returned `jeun` at 0.883 and the model answered
+    from it, proposing `new_appointment` because a digression does not end
+    the appointment. The answer was readable only under `intent is INFO`, so
+    the turn fell past it, burned a retry and replied "Quel numero de creneau
+    choisissez-vous ?" — the caller's question was answered by the system and
+    then discarded.
+
+    The companion test above covers the same digression when the model
+    proposes `info` instead. Both have to work: which of the two it returns
+    is the model's choice, not a property of the turn.
+    """
+    offered = pipeline.run_text_turn("Une IRM du genou droit", booking_call)
+    assert offered.action is Action.OFFER_SLOTS
+    offers = booking_call.live_offers
+
+    faq = "est-ce que je dois etre a jeun pour ca ?"
+    entry = faq_rag.FaqEntry("jeun", "Dois-je etre a jeun ?", "Cela depend de l'examen.")
+    monkeypatch.setattr(faq_rag, "search", lambda text: [faq_rag.Retrieved(entry, 0.883)])
+
+    def complete(prompt: str, **kwargs: Any) -> llm.Completion:
+        return llm.Completion(json.dumps({
+            "reply": "Cela depend. Quel creneau preferez-vous ?",
+            "proposed_action": "answer",
+            # The model keeps the appointment rather than relabelling the
+            # call as an enquiry. This is the line the old gate tripped on.
+            "proposed_intent": "new_appointment",
+            "slots": {}, "answerable": True, "used_faq_ids": ["jeun"],
+            "safety_mentions": [], "end_call": False,
+        }), "test", "test", None, None, 0.1, False)
+
+    monkeypatch.setattr(llm, "complete", complete)
+    answered = pipeline.run_text_turn(faq, booking_call)
+
+    assert answered.action is Action.ANSWER
+    assert entry.answer in answered.reply_text
+    # Answered, then handed back: the question returns and the offers stand.
+    assert pipeline.PENDING_QUESTIONS[OutstandingQuestion.SLOT_CHOICE] in answered.reply_text
+    assert booking_call.live_offers == offers
+    assert booking_call.outstanding_question is OutstandingQuestion.SLOT_CHOICE
+    # A digression is not a failure to understand, so it must not count as a
+    # retry — two of those transfer the call.
+    assert booking_call.failed_matches == 0 and booking_call.audio_retries == 0
+
+    assert pipeline.run_text_turn("le deuxieme", booking_call).action is Action.ASK
+    _give_name(booking_call)
+    assert booking_call.confirmation and booking_call.confirmation.offer == offers[1]
+
+
+def test_offers_name_the_exam_so_a_side_correction_is_audible(
+    booking_call: DialogueState,
+) -> None:
+    """The read-back says which exam the offers are for.
+
+    The slot lines carry the room ("IRM 1"), never the exam. A caller who
+    corrected the side heard the same three offers read back with nothing to
+    tell them the switch had taken — which, from their side of the call, is
+    indistinguishable from being ignored.
+    """
+    offered = pipeline.run_text_turn("Une IRM du genou droit", booking_call)
+
+    assert offered.action is Action.OFFER_SLOTS
+    assert agenda.get_exam("EX034").name_fr in offered.reply_text
+    assert "option 1" in offered.reply_text
+
+
+def test_a_booking_carries_the_patient_name_into_the_agenda(
+    booking_call: DialogueState,
+) -> None:
+    """An appointment must name a patient, not the call that created it.
+
+    `patient_alias` used to be `f"Appel {state.call_id}"` — the call's own
+    uuid4. The reference is unique and collision-checked, so it was sound;
+    the record behind it named nobody. Six characters spoken aloud once were
+    the only key to it, and neither the caller nor the centre could find the
+    appointment again without them.
+    """
+    offer = _choose_last(booking_call)
+    booked = pipeline.run_text_turn("oui", booking_call)
+
+    assert booked.action is Action.BOOK and booked.appointment_id
+    appointment = agenda.get_appointment(booked.appointment_id)
+    assert appointment.patient_alias == _PATIENT
+    assert appointment.slot_ids == offer.slot_ids
+    assert booking_call.call_id not in appointment.patient_alias
+
+
+def test_a_slot_cannot_be_booked_before_a_name_is_given(
+    booking_call: DialogueState,
+) -> None:
+    """The name question is the only route from a held slot to a confirmation."""
+    pipeline.run_text_turn("Une IRM du genou droit", booking_call)
+    held = pipeline.run_text_turn("le dernier", booking_call)
+
+    assert held.action is Action.ASK
+    assert booking_call.outstanding_question is OutstandingQuestion.PATIENT_NAME
+    assert agenda.counts_by_status().get("booked", 0) == 0
+
+    # "oui" is not a name, so it cannot stand in for one.
+    premature = pipeline.run_text_turn("oui", booking_call)
+
+    assert premature.appointment_id is None
+    assert agenda.counts_by_status().get("booked", 0) == 0
+
+
+def test_an_unusable_answer_re_asks_for_the_name(booking_call: DialogueState) -> None:
+    pipeline.run_text_turn("Une IRM du genou droit", booking_call)
+    pipeline.run_text_turn("le dernier", booking_call)
+    again = pipeline.run_text_turn("123456", booking_call)
+
+    assert again.action is Action.ASK
+    assert again.reply_text == pipeline.PENDING_QUESTIONS[OutstandingQuestion.PATIENT_NAME]
+    assert booking_call.outstanding_question is OutstandingQuestion.PATIENT_NAME
+    # The name still lands once it is given.
+    _give_name(booking_call)
+
+
+def test_a_reschedule_keeps_the_name_it_was_booked_under(
+    booking_call: DialogueState,
+) -> None:
+    """Asking again on a move would invite a second, differently spelled name."""
+    reference = agenda.confirm_booking("0", "EX034", "Fatma Trabelsi")
+    pipeline.run_text_turn("Je dois changer la date de mon examen", booking_call)
+    pipeline.run_text_turn(reference, booking_call)
+    held = pipeline.run_text_turn("le premier", booking_call)
+
+    assert held.action is Action.CONFIRM
+    assert booking_call.outstanding_question is OutstandingQuestion.CONFIRMATION
+    assert agenda.get_appointment(reference).patient_alias == "Fatma Trabelsi"
 
 
 def test_booking_confirms_the_held_window_even_on_timeout(booking_call: DialogueState) -> None:

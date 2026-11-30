@@ -511,6 +511,132 @@ EXAMPLES_EXAM = [
 ]
 
 
+#: The order the pipeline runs its stages in, which is the order they are
+#: worth reading in. A stage missing from a turn's trace is simply skipped —
+#: an audio-free turn has no `audio_quality`, a declined turn never reaches
+#: `model`, and that absence is itself informative.
+TRACE_STAGES: tuple[tuple[str, str], ...] = (
+    ("audio_quality", "1 · Portier qualité"),
+    ("stt", "2 · Transcription"),
+    ("repair", "3 · Réparation lexicale"),
+    ("safety", "4 · Règles médicales (avant le modèle)"),
+    ("intent_gate", "5 · Portier d'intention"),
+    ("final_routing", "5b · Routage retenu"),
+    ("frustration", "6 · Frustration"),
+    ("faq", "7 · Recherche FAQ"),
+    ("exam", "8 · Identification d'examen"),
+    ("model", "9 · Appel au modèle"),
+    ("proposal", "10 · Proposition du modèle"),
+    ("proposal_safety", "11 · Règles médicales (après le modèle)"),
+    ("appointment_lookup", "12 · Recherche de rendez-vous"),
+    ("agenda", "13 · Agenda — validé puis appliqué"),
+    ("agenda_rejection", "13 · Agenda — refusé par Python"),
+    ("agenda_refresh", "13b · Agenda — nouvelles disponibilités"),
+    ("result", "14 · Résultat du tour"),
+)
+
+#: Fields long enough to deserve a code fence rather than a table row.
+_TRACE_BLOCKS = ("system", "prompt", "raw_response", "reply", "text", "repaired")
+
+
+def _trace_scalar(value: Any) -> str:
+    """One trace value as a single line."""
+    if isinstance(value, float):
+        return f"{value:.3f}"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_trace_scalar(item) for item in value) if value else "—"
+    if isinstance(value, dict):
+        return ", ".join(f"{k}={_trace_scalar(v)}" for k, v in value.items()) or "—"
+    if value is None or value == "":
+        return "—"
+    return str(value)
+
+
+def _trace_section(title: str, data: Any) -> list[str]:
+    """Render one stage: scalars as a list, long strings as fenced blocks."""
+    lines = [f"#### {title}", ""]
+    if not isinstance(data, dict):
+        lines += [f"`{_trace_scalar(data)}`", ""]
+        return lines
+
+    blocks: list[tuple[str, str]] = []
+    for key, value in data.items():
+        if key in _TRACE_BLOCKS and isinstance(value, str) and value.strip():
+            blocks.append((key, value))
+        elif key == "hits" and isinstance(value, list):
+            if not value:
+                lines.append("- `hits` — aucun passage retenu")
+                continue
+            lines.append(f"- `hits` — {len(value)} passage(s)")
+            for hit in value:
+                entry = hit if isinstance(hit, dict) else {"value": hit}
+                faq_id = entry.get("faq_id") or entry.get("entry", {}).get("faq_id", "?")
+                score = entry.get("score")
+                shown = f"{score:.3f}" if isinstance(score, float) else _trace_scalar(score)
+                lines.append(f"    - `{faq_id}` {shown}")
+        elif key in ("candidates", "edits", "safety_flags") and isinstance(value, list):
+            lines.append(f"- `{key}` — {len(value)}")
+            for item in value[:5]:
+                lines.append(f"    - {_trace_scalar(item)}")
+        else:
+            lines.append(f"- `{key}` — {_trace_scalar(value)}")
+
+    for key, value in blocks:
+        lines += ["", f"**{key}** ({len(value)} caractères)", "", "```text",
+                  value.strip(), "```"]
+    lines.append("")
+    return lines
+
+
+def render_turn_trace(trace: dict[str, Any] | None) -> str:
+    """The whole turn, stage by stage, as the pipeline saw it.
+
+    Shown in the browser and **never written to disk**: the prompt contains the
+    caller's own words, and Rule 3 keeps those out of files and logs. Enabling
+    the trace changes nothing about how the turn runs — the pipeline records it
+    only when asked, so a demo without the box ticked carries no cost.
+    """
+    if not trace:
+        return "_Cochez « Tracer le tour » puis renvoyez un message._"
+
+    lines: list[str] = ["### Trace du tour", ""]
+
+    model = trace.get("model") or {}
+    if model:
+        outcome = model.get("outcome", "—")
+        lines += [
+            f"**Le modèle a répondu :** `{outcome}`"
+            + (f" · {model.get('model', '')}" if model.get("model") else "")
+            + (f" · budget {model['timeout_s']:g}s" if model.get("timeout_s") else ""),
+            "",
+        ]
+    else:
+        lines += ["**Le modèle n'a pas été appelé pour ce tour.**", ""]
+
+    for key, title in TRACE_STAGES:
+        if key in trace:
+            lines += _trace_section(title, trace[key])
+
+    before = trace.get("booking_before")
+    after = trace.get("booking_after")
+    if before is not None or after is not None:
+        lines += ["#### Effets sur l'agenda", ""]
+        if before == after:
+            lines += ["- rien n'a changé dans la base", ""]
+        else:
+            lines += [f"- avant — {_trace_scalar(before)}",
+                      f"- après — {_trace_scalar(after)}", ""]
+
+    unseen = [k for k in trace if k not in dict(TRACE_STAGES)
+              and k not in ("booking_before", "booking_after")]
+    if unseen:
+        lines += ["#### Autres étapes", ""]
+        for key in unseen:
+            lines += _trace_section(key, trace[key])
+
+    return "\n".join(lines)
+
+
 def _call_messages(state: DialogueState) -> list[dict[str, str]]:
     return [
         {"role": "user" if turn.role == "caller" else "assistant", "content": turn.text}
@@ -528,24 +654,28 @@ def start_demo_call(state: DialogueState | None) -> tuple:
         _release_session(state)
     except (OSError, RuntimeError, sqlite3.Error):
         return (state, gr.skip(), gr.skip(), "Impossible de fermer l'appel précédent.",
-                gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip())
+                gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip())
     state = pipeline.start_call()
-    return state, _call_messages(state), None, "Appel en cours", "", "", "", "", None
+    return (state, _call_messages(state), None, "Appel en cours", "", "", "",
+            render_turn_trace(None), "", None)
 
 
 def submit_demo_turn(
-    text: str, audio: str | None, speak: bool, use_llm: bool, state: DialogueState | None,
+    text: str, audio: str | None, speak: bool, use_llm: bool, trace_on: bool,
+    state: DialogueState | None,
 ) -> tuple:
     if state is not None and (state.closed or state.escalated):
         return (state, gr.skip(), gr.skip(), gr.skip(),
-                gr.skip(), gr.skip(), gr.skip(), "", None)
+                gr.skip(), gr.skip(), gr.skip(), gr.skip(), "", None)
     text = (text or "").strip()
     if bool(text) == bool(audio):
         return (state, gr.skip(), gr.skip(), "Envoyez un texte ou un enregistrement.",
-                gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip())
+                gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip())
     state = state or pipeline.start_call()
-    result = (pipeline.run_turn(audio, state, speak=speak, use_llm=use_llm) if audio
-              else pipeline.run_text_turn(text, state, speak=speak, use_llm=use_llm))
+    result = (pipeline.run_turn(audio, state, speak=speak, use_llm=use_llm,
+                                trace_enabled=trace_on) if audio
+              else pipeline.run_text_turn(text, state, speak=speak, use_llm=use_llm,
+                                          trace_enabled=trace_on))
     status = "Appel en cours"
     if result.escalation:
         status = "Transfert demandé. Cliquez sur **Nouvel appel** pour reprendre."
@@ -561,7 +691,8 @@ def submit_demo_turn(
     return (
         state, _call_messages(state), str(result.reply_audio.path) if result.reply_audio else None,
         status, timing, render_gate(result.audio_report) if result.audio_report else "",
-        render_stt(result.transcript) if result.transcript else "", "", None,
+        render_stt(result.transcript) if result.transcript else "",
+        render_turn_trace(result.trace), "", None,
     )
 
 
@@ -591,6 +722,11 @@ def build_ui() -> gr.Blocks:
             with gr.Row():
                 call_speak = gr.Checkbox(value=False, label="Répondre en audio")
                 call_llm = gr.Checkbox(value=True, label="Utiliser le modèle")
+                call_trace = gr.Checkbox(
+                    value=False, label="Tracer le tour",
+                    info="Montre le prompt envoyé, la réponse brute et ce que "
+                         "chaque étape a décidé. Rien n'est écrit sur le disque.",
+                )
                 call_send = gr.Button("Envoyer", variant="primary")
                 call_reset = gr.Button("Nouvel appel")
             call_reply = gr.Audio(label="Réponse audio", type="filepath")
@@ -598,9 +734,12 @@ def build_ui() -> gr.Blocks:
                 call_timing = gr.Markdown(label="Durées")
                 call_quality = gr.Markdown(label="Qualité")
                 call_transcript = gr.Markdown(label="Transcription")
+            with gr.Accordion("Trace du tour — tout ce qui s'est passé", open=False):
+                call_trace_panel = gr.Markdown(render_turn_trace(None))
             outputs = [call_state, conversation, call_reply, status, call_timing,
-                       call_quality, call_transcript, call_text, call_audio]
-            inputs = [call_text, call_audio, call_speak, call_llm, call_state]
+                       call_quality, call_transcript, call_trace_panel,
+                       call_text, call_audio]
+            inputs = [call_text, call_audio, call_speak, call_llm, call_trace, call_state]
             for event in (call_send.click, call_text.submit):
                 event(submit_demo_turn, inputs=inputs, outputs=outputs, concurrency_id="wp6-call")
             call_reset.click(start_demo_call, inputs=[call_state], outputs=outputs,

@@ -28,6 +28,8 @@ dependencies = [
     "qdrant-client>=1.20.0",
     "wordfreq>=3.1.1",
     "google-genai>=3.6.1",
+    "webrtcvad-wheels>=2.0.14.post1",
+    "soxr>=0.5.0",
 ]
 
 [project.optional-dependencies]

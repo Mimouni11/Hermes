@@ -1092,6 +1092,38 @@ def _caller_ref(state: DialogueState) -> str:
 
 
 def warm_up() -> dict[str, Any]:
-    """Preload the models and indexes so the first real turn is not slow."""
-    ...
+    """Preload the models and indexes so the first real turn is not slow.
+
+    Written for the phone link, where the cost of not doing this lands on a
+    real caller: Whisper, the sentence embedder and the frustration ensemble
+    together take tens of seconds to load, and lazily they load inside the
+    first turn. On the Gradio bench that is a slow first click; on a call it
+    is silence while someone waits.
+
+    Best effort, by design. Each component is loaded in its own `try`, so a
+    missing frustration model or an unreachable Qdrant delays nothing and
+    stops nothing — the pipeline already degrades for each of those on its
+    own, and a warm-up that refuses to finish would be worse than one that
+    reports what it managed. The returned dict says what actually loaded, and
+    the caller is expected to log it rather than trust it.
+    """
+    from hermes.infra import embeddings
+    from hermes.understand import frustration
+
+    loaded: dict[str, Any] = {}
+    steps: tuple[tuple[str, Any], ...] = (
+        ("stt", lambda: stt.load_model().backend),
+        ("lexicon", lambda: len(lexicon.load_lexicon().domain)),
+        ("exam_index", lambda: len(exam_bot.get_index().exams)),
+        ("embeddings", lambda: get_settings().embedding_model
+         if embeddings.load_model() is not None else None),
+        ("frustration", lambda: frustration.load_model() is not None),
+        ("tts", lambda: tts.synthesise(greeting()).backend),
+    )
+    for name, step in steps:
+        try:
+            loaded[name] = step()
+        except Exception as exc:  # noqa: BLE001 - a warm-up never blocks a call
+            loaded[name] = f"unavailable: {type(exc).__name__}"
+    return loaded
 

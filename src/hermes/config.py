@@ -49,6 +49,11 @@ class Paths:
     agenda_db: Path
     llm_cache: Path
     call_log: Path
+    #: Gitignored, and it has to stay that way: `phone_audio` holds raw caller
+    #: speech, which Rule 3 keeps off anything committed.
+    logs: Path
+    #: One WAV per phone call, for checking what the STT will actually be fed.
+    phone_audio: Path
     #: Synthesised lines, keyed by hash. The agent repeats its prompts and the
     #: fixed safety script constantly, so each is spoken into a file once.
     tts_cache: Path
@@ -88,6 +93,34 @@ class Settings:
     #: The rate the agent's replies are written at. Higher than the 16 kHz the
     #: STT side uses: nothing transcribes these, and the listening test does.
     tts_sample_rate: int
+
+    #: Where the Asterisk AudioSocket server listens. Loopback by default:
+    #: the protocol has no authentication of any kind, so anything that can
+    #: reach the port is a call.
+    audiosocket_host: str
+    audiosocket_port: int
+    #: AudioSocket is fixed at 8 kHz signed 16-bit mono by the protocol, and
+    #: 20 ms frames are what Asterisk sends. Neither is ours to choose; they
+    #: are here so nothing hard-codes them.
+    audiosocket_sample_rate: int
+    audiosocket_frame_ms: int
+
+    # --- turn-taking on the phone ---
+    #: webrtcvad aggressiveness, 0 (permissive) to 3 (strict). Ignored by the
+    #: energy fallback, which has no equivalent dial.
+    vad_aggressiveness: int
+    #: Voiced audio needed before a turn is considered to have started. Short
+    #: enough not to clip the first syllable, long enough that a line click
+    #: is not a turn.
+    vad_speech_start_ms: int
+    #: Silence that ends a turn. 700 ms is a compromise: French callers pause
+    #: mid-sentence, and anything under about half a second cuts them off.
+    vad_silence_end_ms: int
+    #: Hard ceiling on one utterance, so a held line cannot buffer forever.
+    vad_max_utterance_s: float
+    #: No speech at all for this long is a silent turn, routed through the
+    #: same reject path as unintelligible audio.
+    vad_no_speech_s: float
     language: str
 
     embedding_model: str
@@ -228,6 +261,15 @@ DEFAULTS: dict[str, object] = {
     "STT_COMPUTE_TYPE": "int8",
     "TTS_BACKEND": "piper",
     "TTS_SAMPLE_RATE": 22050,
+    "AUDIOSOCKET_HOST": "127.0.0.1",
+    "AUDIOSOCKET_PORT": 9092,
+    "AUDIOSOCKET_SAMPLE_RATE": 8000,
+    "AUDIOSOCKET_FRAME_MS": 20,
+    "VAD_AGGRESSIVENESS": 2,
+    "VAD_SPEECH_START_MS": 200,
+    "VAD_SILENCE_END_MS": 700,
+    "VAD_MAX_UTTERANCE_S": 15.0,
+    "VAD_NO_SPEECH_S": 8.0,
     "LANGUAGE": "fr",
     # Multilingual on purpose: the corpora carry French, Darija in Arabic
     # script, Arabizi and code-switched sentences, and one model has to embed
@@ -601,6 +643,7 @@ def build_paths(root: Path | None = None) -> Paths:
     data = base / "data"
     processed = data / "processed"
     reports = base / "reports"
+    logs = base / "logs"
 
     paths = Paths(
         root=base,
@@ -614,6 +657,8 @@ def build_paths(root: Path | None = None) -> Paths:
         agenda_db=processed / "agenda.db",
         llm_cache=processed / "llm_cache.sqlite",
         call_log=processed / "calls.jsonl",
+        logs=logs,
+        phone_audio=logs / "phone",
         tts_cache=processed / "tts_cache",
     )
 
@@ -646,6 +691,15 @@ def load_settings(env_file: Path | None = None) -> Settings:
         tts_backend=_as_str("TTS_BACKEND"),
         tts_voice=_raw("TTS_VOICE"),
         tts_sample_rate=_as_int("TTS_SAMPLE_RATE"),
+        audiosocket_host=_as_str("AUDIOSOCKET_HOST"),
+        audiosocket_port=_as_int("AUDIOSOCKET_PORT"),
+        audiosocket_sample_rate=_as_int("AUDIOSOCKET_SAMPLE_RATE"),
+        audiosocket_frame_ms=_as_int("AUDIOSOCKET_FRAME_MS"),
+        vad_aggressiveness=_as_int("VAD_AGGRESSIVENESS"),
+        vad_speech_start_ms=_as_int("VAD_SPEECH_START_MS"),
+        vad_silence_end_ms=_as_int("VAD_SILENCE_END_MS"),
+        vad_max_utterance_s=_as_float("VAD_MAX_UTTERANCE_S"),
+        vad_no_speech_s=_as_float("VAD_NO_SPEECH_S"),
         language=_as_str("LANGUAGE"),
         embedding_model=_as_str("EMBEDDING_MODEL"),
         embedding_dim=_as_int("EMBEDDING_DIM"),

@@ -12,6 +12,14 @@ gTTS
 # --- audio ---
 librosa
 soundfile
+soxr
+
+# --- telephony ---
+# Turn-taking on the AudioSocket link. The `-wheels` fork is the same library
+# with prebuilt wheels: it imports as `webrtcvad`, so nothing in the code
+# names the fork. Trained on telephone-band speech, which is what an 8 kHz
+# call is.
+webrtcvad-wheels
 
 # --- data and modelling ---
 numpy

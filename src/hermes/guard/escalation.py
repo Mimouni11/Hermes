@@ -15,49 +15,55 @@ judgement and are applied after the LLM call, not by it.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-from enum import Enum
+from collections.abc import Iterable
 from typing import Any
 
 from hermes.agent import AgentDecision, DialogueState
+from hermes.guard.handover import (
+    DEFAULT_ROUTE,
+    DEFAULT_SAFETY_SCRIPT,
+    EMERGENCY_NUMBER,
+    EMERGENCY_SCRIPT,
+    ROUTES,
+    SAFETY_SCRIPTS,
+    Escalation,
+    Priority,
+    Reason,
+    emergency_script,
+    escalate_for,
+    no_escalation,
+    priority_for,
+    route,
+    safety_script,
+)
 from hermes.understand.frustration import FrustrationScore
 from hermes.understand.intent_gate import IntentDecision
 
-
-class Reason(str, Enum):
-    """Why a call is being escalated."""
-
-    CALLER_REQUEST = "caller_request"
-    FRUSTRATION = "frustration"
-    MEDICAL_URGENCY = "medical_urgency"
-    MEDICAL_ADVICE = "medical_advice"
-    RESULTS_REQUEST = "results_request"
-    REPEATED_FAILURE = "repeated_failure"
-    TURN_LIMIT = "turn_limit"
-    OUT_OF_SCOPE = "out_of_scope"
-    AUDIO_QUALITY = "audio_quality"
-    SYSTEM_ERROR = "system_error"
-    AGENT_REQUEST = "agent_request"
-
-
-class Priority(str, Enum):
-    """How fast the handover has to happen."""
-
-    IMMEDIATE = "immediate"
-    HIGH = "high"
-    NORMAL = "normal"
-
-
-@dataclass(frozen=True)
-class Escalation:
-    """The decision to hand a call to a human."""
-
-    escalate: bool
-    reason: Reason | None
-    priority: Priority
-    script: str
-    transfer_to: str | None
-    end_call: bool
+#: The types and the handover script live in :mod:`hermes.guard.handover`, a
+#: leaf module, because the intent gate needs the wording too and this module
+#: imports the intent gate. They are re-exported here so `escalation.Reason`
+#: and `escalation.safety_script()` keep working — this module stays the one
+#: callers import.
+__all__ = [
+    "DEFAULT_ROUTE",
+    "DEFAULT_SAFETY_SCRIPT",
+    "EMERGENCY_NUMBER",
+    "EMERGENCY_SCRIPT",
+    "ROUTES",
+    "SAFETY_SCRIPTS",
+    "Escalation",
+    "Priority",
+    "Reason",
+    "check",
+    "check_transcript",
+    "emergency_script",
+    "escalate_for",
+    "medical_rule_hit",
+    "no_escalation",
+    "priority_for",
+    "route",
+    "safety_script",
+]
 
 
 # --------------------------------------------------------------------------
@@ -396,14 +402,39 @@ def medical_rule_hit(text: str) -> str | None:
     return None
 
 
-def emergency_script() -> str:
-    """Return the fixed words for a suspected emergency: call 15, transferring now."""
-    ...
+def mentions_rule_hit(mentions: Iterable[str] | None) -> str | None:
+    """Apply the medical rules to the safety terms *the model* reported.
 
+    This is the only safety signal in the system that does not exist before
+    the model runs, and until WP7 it was parsed into
+    `AgentDecision.safety_mentions` and dropped on the floor.
 
-def safety_script(reason: Reason) -> str:
-    """Return the handover wording for a given escalation reason."""
-    ...
+    What it buys, concretely: the regexes read the transcript, and the
+    transcript is what Whisper heard. A caller who says "pacemaker" in Darija,
+    or whose "pacemaker" came through as "pass maker", produces no rule hit —
+    `METAL_IN_BODY_PATTERNS` says as much in its own comment, that a list of
+    implant nouns "cannot be what a safety net depends on when the transcriber
+    mangles exactly these words". The model sees the repaired text and the
+    whole history and normalises what it understood into a French term. Run
+    that term through the rules and the net catches what the transcript lost.
+
+    The model does not get to escalate. It reports a term; the term still has
+    to match a deterministic rule. That is `docs/WP6.md`'s constraint on this
+    field — "the field informs the conversation; it is not permitted to end
+    it" — and it is the whole architecture in one function: the model widens
+    what the rules can see, never what they decide.
+
+    `WEAK_ADVICE_PATTERNS` is deliberately excluded. Those are the phrasings
+    that are medical only in context — "résultat", "compte-rendu" — and a
+    bare term carries no context to judge. A model reporting "résultats" as a
+    safety mention would otherwise transfer every caller collecting a report.
+    """
+    for mention in mentions or ():
+        if _matches(mention, URGENCY_PATTERNS):
+            return "urgency"
+        if _matches(mention, ABSOLUTE_PATTERNS):
+            return "advice"
+    return None
 
 
 def check(
@@ -413,15 +444,42 @@ def check(
     intent: IntentDecision | None = None,
     frustration: FrustrationScore | None = None,
 ) -> Escalation:
-    """Apply every escalation rule to this turn and return the verdict."""
-    ...
+    """The post-LLM safety gate: one verdict for the turn, after the model ran.
 
+    Two things were wrong before this existed, and the second is the reason
+    the first mattered so little.
 
-def route(reason: Reason) -> str:
-    """Return the queue or extension a reason should be transferred to."""
-    ...
+    **The old post-LLM check could not fire.** `pipeline.py` ran
+    `check_transcript(text, repaired=routed_text)` inside the branch that
+    applies a booking action — the same function, on the same two strings,
+    that had already run at the top of the turn, and without the
+    `safety_flags` the earlier call passes. It was strictly weaker than the
+    pre-LLM check, so it could never catch anything the pre-LLM check had
+    missed. Rule 2's post-LLM guarantee was satisfied in letter and empty in
+    substance.
 
+    **Checking the model's reply would guard nothing.** `docs/WP7.md`'s
+    Decision 3 proposed re-reading `decision.reply` on the theory that a model
+    can give medical advice in its own words. It can — but those words are
+    never spoken. Every reply the caller hears is built by Python: a template,
+    a FAQ answer taken verbatim from the corpus, or the fixed
+    `fallback_decision` sentence. `decision.reply` reaches `state.turns` and
+    the trace, and nothing else.
 
-def no_escalation() -> Escalation:
-    """Return the neutral decision: carry on with the bot."""
-    ...
+    So the post-LLM check is `safety_mentions`, which is the one input that is
+    genuinely new after the call. See :func:`mentions_rule_hit`.
+
+    `intent` and `frustration` stay in the signature because they are part of
+    this function's published contract, and unused on purpose: WP6 owns the
+    frustration and retry policy, in `DialogueState.record_frustration` and
+    `record_retry`, and it works. Re-deciding it here would give one policy
+    two owners.
+    """
+    rule = check_transcript(text)
+    if rule is None and decision is not None:
+        rule = mentions_rule_hit(decision.safety_mentions)
+    if rule is None:
+        return no_escalation()
+    return escalate_for(
+        Reason.MEDICAL_URGENCY if rule == "urgency" else Reason.MEDICAL_ADVICE
+    )

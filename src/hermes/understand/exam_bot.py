@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from hermes.config import get_settings
+from hermes.guard import handover
 
 # --------------------------------------------------------------------------
 # Normalisation
@@ -1039,7 +1040,7 @@ def identify(
             return result(
                 Status.TRANSFER, Reason.ESCALATE,
                 "Cet examen demande l'avis d'un de nos praticiens. "
-                "Je vous passe le secrétariat.",
+                + handover.TRANSFER_CLAUSE,
                 exam_id=exam_id,
             )
         return result(Status.MATCHED, reason, "", exam_id=exam_id)

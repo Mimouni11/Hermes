@@ -51,6 +51,8 @@ python-dotenv
 
 # --- evaluation ---
 jiwer
+# Report figures, via scripts/make_report_figures.py.
+matplotlib
 
 # --- tests ---
 pytest

@@ -88,3 +88,8 @@ logs/
 Thumbs.db
 .vscode/
 .idea/
+
+# --- the report ---
+# Built locally, copied out, then the folder is deleted. Nothing in it is
+# tracked: not the .tex, not the generated figures, not the PDF.
+report/

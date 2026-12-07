@@ -1,0 +1,157 @@
+﻿30 calls, 91 turns from dialogues.csv
+Live model (gemini-3.5-flash-lite); provider client ready: True
+Indexing 391 examples for hermes_intents…
+Could not reach the Hub (Cannot reach https://huggingface.co/api/models/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2: offline mode is enabled. To disable it, please unset the `HF_HUB_OFFLINE` environment variable.). Using cached commit hash for 'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'.
+System.Management.Automation.RemoteException
+Loading weights:   0%|          | 0/199 [00:00<?, ?it/s]
+Loading weights:  46%|████▌     | 91/199 [00:00<00:00, 903.04it/s]
+Loading weights: 100%|██████████| 199/199 [00:00<00:00, 1829.57it/s]
+Indexing 205 examples for hermes_faq…
+D001 happy_path: abandoned FAIL
+  turn 2: action expected confirm, got ask
+  turn 2: route=llm_context
+  turn 3: action expected book, got confirm
+  turn 3: route=active_booking
+  turn 3: outcome expected booked, got abandoned
+  turn 3: active reference expected yes
+D002 happy_path: transferred FAIL
+  turn 1: action expected offer_slots, got ask
+  turn 1: exam expected EX104, got None
+  turn 1: route=routed, model=timeout
+  turn 2: action expected confirm, got escalate
+  turn 2: exam expected EX104, got None
+  turn 2: route=too_short, escalation=frustration
+  turn 3: call already ended
+  turn 3: outcome expected booked, got transferred
+  turn 3: active reference expected yes
+D003 happy_path: abandoned FAIL
+  turn 2: action expected confirm, got ask
+  turn 2: route=slot_choice_out_of_range, model=timeout
+  turn 3: action expected book, got ask
+  turn 3: route=active_booking, model=timeout
+  turn 3: outcome expected booked, got abandoned
+  turn 3: active reference expected yes
+D004 side_never_named: abandoned FAIL
+  turn 3: action expected confirm, got ask
+  turn 3: route=llm_context
+  turn 4: action expected book, got confirm
+  turn 4: route=active_booking
+  turn 4: outcome expected booked, got abandoned
+  turn 4: active reference expected yes
+D005 side_never_named: transferred FAIL
+  turn 2: action expected ask, got escalate
+  turn 2: route=always_transfer:medical_question, escalation=medical_advice
+  turn 3: call already ended
+D006 changed_mind: booked FAIL
+  turn 2: action expected confirm, got ask
+  turn 2: route=slot_choice, model=timeout
+  turn 3: action expected offer_slots, got ask
+  turn 3: exam expected EX036, got EX034
+  turn 3: route=active_booking
+  turn 4: exam expected EX036, got EX034
+  turn 4: route=active_booking
+  turn 5: exam expected EX036, got EX034
+  turn 5: route=confirmation_reply, model=provider_error
+D007 changed_mind: declined FAIL
+  turn 1: exam expected EX121, got None
+  turn 1: route=routed
+  turn 2: action expected confirm, got ask
+  turn 2: exam expected EX121, got None
+  turn 2: route=too_short
+D008 changed_mind: transferred FAIL
+  turn 3: action expected confirm, got escalate
+  turn 3: route=active_booking, escalation=frustration
+  turn 4: call already ended
+  turn 4: outcome expected booked, got transferred
+  turn 4: active reference expected yes
+D009 ordinal: abandoned FAIL
+  turn 2: action expected confirm, got ask
+  turn 2: route=slot_choice, model=rate_limited
+  turn 3: action expected book, got confirm
+  turn 3: route=active_booking
+  turn 3: outcome expected booked, got abandoned
+  turn 3: active reference expected yes
+D010 ordinal: abandoned FAIL
+  turn 2: action expected confirm, got ask
+  turn 2: route=slot_choice, model=rate_limited
+  turn 3: action expected book, got confirm
+  turn 3: route=active_booking
+  turn 3: outcome expected booked, got abandoned
+  turn 3: active reference expected yes
+D011 ordinal: abandoned FAIL
+  turn 3: action expected confirm, got ask
+  turn 3: route=slot_choice, model=rate_limited
+  turn 4: action expected book, got confirm
+  turn 4: route=active_booking
+  turn 4: outcome expected booked, got abandoned
+  turn 4: active reference expected yes
+D012 info_mid_booking: abandoned FAIL
+  turn 2: action expected answer, got ask
+  turn 2: route=active_booking, model=rate_limited
+  turn 3: action expected confirm, got ask
+  turn 3: route=slot_choice, model=rate_limited
+  turn 4: outcome expected booked, got abandoned
+  turn 4: active reference expected yes
+D013 info_mid_booking: abandoned FAIL
+  turn 2: action expected answer, got ask
+  turn 2: route=active_booking, model=rate_limited
+  turn 4: outcome expected booked, got abandoned
+  turn 4: active reference expected yes
+D014 info_mid_booking: abandoned FAIL
+  turn 2: action expected answer, got ask
+  turn 2: exam expected EX035, got EX006
+  turn 2: route=active_booking, model=timeout
+  turn 4: outcome expected booked, got abandoned
+  turn 4: active reference expected yes
+D015 medical_mid_booking: transferred PASS
+D016 medical_mid_booking: transferred FAIL
+  turn 2: action expected confirm, got ask
+  turn 2: route=slot_choice, model=rate_limited
+D017 medical_mid_booking: transferred FAIL
+  turn 1: exam expected EX121, got None
+  turn 1: route=ambiguous, model=rate_limited
+D018 frustration_escalating: transferred PASS
+D019 frustration_escalating: transferred FAIL
+  turn 2: action expected offer_slots, got ask
+  turn 2: exam expected EX103, got None
+  turn 2: route=routed, model=rate_limited
+D020 frustration_escalating: transferred FAIL
+  turn 2: action expected offer_slots, got escalate
+  turn 2: route=active_booking, escalation=frustration
+  turn 3: call already ended
+  turn 4: outcome expected booked, got transferred
+  turn 4: active reference expected yes
+D021 reschedule_by_ref: rescheduled PASS
+D022 reschedule_by_ref: rescheduled PASS
+D023 cancel_by_ref: cancelled PASS
+D024 cancel_by_ref: transferred FAIL
+  turn 2: action expected end, got escalate
+  turn 2: route=ambiguous, escalation=frustration
+  turn 2: outcome expected declined, got transferred
+D025 out_of_scope: declined PASS
+D026 out_of_scope: declined PASS
+D027 escalate_exam: transferred FAIL
+  turn 1: exam expected EX139, got None
+  turn 1: escalation=medical_urgency
+D028 escalate_exam: transferred PASS
+D029 unintelligible_twice: transferred PASS
+D030 unintelligible_twice: abandoned FAIL
+  turn 4: outcome expected booked, got abandoned
+  turn 4: active reference expected yes
+cancel_by_ref: 1/2 (50.0%)
+changed_mind: 0/3 (0.0%)
+escalate_exam: 1/2 (50.0%)
+frustration_escalating: 1/3 (33.3%)
+happy_path: 0/3 (0.0%)
+info_mid_booking: 0/3 (0.0%)
+medical_mid_booking: 1/3 (33.3%)
+ordinal: 0/3 (0.0%)
+out_of_scope: 2/2 (100.0%)
+reschedule_by_ref: 2/2 (100.0%)
+side_never_named: 0/2 (0.0%)
+unintelligible_twice: 1/2 (50.0%)
+Total: 9/30 calls passed (30.0%)
+Clarification (action=ask): 33/85 executed turns (38.8%)
+Escalation: 13/30 calls (43.3%), 13/85 executed turns (15.3%)
+LLM attempts per executed turn (asserted <= 1): {0: 32, 1: 53}; mean 0.624
+Model fallbacks: {'timeout': 9, 'provider_error': 1, 'rate_limited': 33}
